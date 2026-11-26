@@ -22,9 +22,9 @@ import { useNavigate } from 'react-router-dom';
 import Header from '../../components/Header';
 import Sidebar from '../../components/Sidebar';
 import { formatMttrValue } from '../../components/MttrCard';
+import useAuth from '../../hooks/useAuth';
 import { adminService } from '../../services/adminService';
 import { ticketService } from '../../services/ticketService';
-import useAuth from '../../hooks/useAuth';
 
 const AdminDashboard = () => {
   const { user } = useAuth();
@@ -148,7 +148,7 @@ const AdminDashboard = () => {
                   <p className="text-xs text-emerald-600 font-medium mt-0.5 flex items-center gap-1">
                     <span>{ticketsData?.resolved_count ?? 0} Resolved</span>
                     <span className="text-gray-400">•</span>
-                    <span className="text-blue-600">{ticketsData?.resolution_rate ?? 0}% Rate</span>
+                    <span className="text-blue-600">{ticketsData?.resolution_rate != null ? `${ticketsData.resolution_rate}%` : '—'} Rate</span>
                   </p>
                 </div>
                 <div className="w-12 h-12 rounded-xl bg-blue-50 text-[#00ABE4] flex items-center justify-center group-hover:scale-110 transition-transform">

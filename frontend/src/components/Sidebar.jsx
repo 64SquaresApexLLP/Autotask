@@ -1,5 +1,5 @@
 import React from 'react';
-import { Settings, Wrench, FileText, Users, BarChart3, CheckSquare, AlertCircle, List, Timer, Network, ShieldCheck, Truck } from 'lucide-react';
+import { Settings, Wrench, FileText, Users, BarChart3, CheckSquare, AlertCircle, List, Timer, Network, ShieldCheck, Truck, BookOpen } from 'lucide-react';
 import useAuth from '../hooks/useAuth';
 import { NavLink } from 'react-router-dom';
 
@@ -23,6 +23,7 @@ const Sidebar = () => {
     { icon: List, label: 'My Tickets', path: '/technician/my-tickets' },
     ...(hasFeature('network_ontology') ? [{ icon: Network, label: 'Network Ontology', path: '/technician/ontology' }] : []),
     { icon: Timer, label: 'MTTR Report', path: '/technician/mttr-report' },
+    { icon: BookOpen, label: 'Ticket Time Guide', path: '/technician/guide' },
   ];
 
   const adminMenuItems = [
@@ -34,10 +35,10 @@ const Sidebar = () => {
     ...(hasFeature('network_ontology') ? [{ icon: Network, label: 'Network Ontology', path: '/technician/ontology' }] : [])
   ];
 
-  const menuItems = user?.role === 'admin' 
-    ? adminMenuItems 
-    : user?.role === 'user' 
-      ? userMenuItems 
+  const menuItems = user?.role === 'admin'
+    ? adminMenuItems
+    : user?.role === 'user'
+      ? userMenuItems
       : technicianMenuItems;
 
   return (
@@ -48,10 +49,10 @@ const Sidebar = () => {
             <NavLink
               to={item.path}
               key={index}
-              className={({ isActive }) => 
+              className={({ isActive }) =>
                 `w-full flex items-center space-x-3 px-4 py-3 rounded-lg transition-colors text-base ${
-                  isActive 
-                    ? 'bg-[#E9F1FA] text-[#00ABE4] font-semibold' 
+                  isActive
+                    ? 'bg-[#E9F1FA] text-[#00ABE4] font-semibold'
                     : 'text-gray-700 hover:bg-[#E9F1FA] hover:text-[#00ABE4]'
                 }`
               }
