@@ -226,7 +226,7 @@ def test_assignment_agent_non_cttc_no_eligible_tech_returns_unassigned_admin_ale
 def test_cross_org_manual_assignment_rejected_404():
     control_store.register_organisation(
         organisation_id="64_SQUARES",
-        organisation_name="64 Squares",
+        organisation_name="LKB",
         data_schema="ORG_64SQUARES",
         reporting_schema="ORG_64SQUARES_REPORTING",
         status="ACTIVE",

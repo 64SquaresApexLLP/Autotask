@@ -131,7 +131,7 @@ def test_ai_gateway_outage_fails_closed_without_external_fallback():
 def test_chatbot_prompt_injection_rejected_at_api_boundary():
     control_store.register_organisation(
         organisation_id="64_SQUARES",
-        organisation_name="64 Squares",
+        organisation_name="LKB",
         data_schema="ORG_64SQUARES",
         reporting_schema="ORG_64SQUARES_REPORTING",
         status="ACTIVE",

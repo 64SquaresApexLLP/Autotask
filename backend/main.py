@@ -330,13 +330,16 @@ def verify_refresh_token(token: str) -> Optional[dict]:
     """Verify and decode refresh token."""
     return verify_token(token, token_type="refresh")
 
-def authenticate_admin_from_db(username: str, password: str) -> Optional[dict]:
-    """Authenticate admin user strictly from Snowflake ADMIN_USERS table."""
+def authenticate_admin_from_db(
+    username: str, password: str, schema_name: Optional[str] = None, organisation_id: str = "CTTC"
+) -> Optional[dict]:
+    """Authenticate admin user strictly from Snowflake ADMIN_USERS table in target schema."""
+    target_schema = (schema_name or SF_SCHEMA).strip().upper()
     try:
         if snowflake_conn and snowflake_conn.is_connected():
             query = f"""
-            SELECT * FROM {SF_DATABASE}.{SF_SCHEMA}.ADMIN_USERS
-            WHERE UPPER(ADMIN_ID) = UPPER(%s) OR UPPER(USERNAME) = UPPER(%s) OR LOWER(EMAIL) = LOWER(%s)
+            SELECT * FROM {SF_DATABASE}.{target_schema}.ADMIN_USERS
+            WHERE UPPER(ADMIN_ID) = UPPER(%s) OR UPPER(USERNAME) = UPPER(%s) OR (EMAIL IS NOT NULL AND EMAIL != '' AND LOWER(EMAIL) = LOWER(%s))
             """
             results = snowflake_conn.execute_query(query, (username, username, username))
             if results:
@@ -353,6 +356,7 @@ def authenticate_admin_from_db(username: str, password: str) -> Optional[dict]:
                     return {
                         "username": admin.get('USERNAME') or admin.get('ADMIN_ID'),
                         "role": "admin",
+                        "organisation_id": str(admin.get('ORGANISATION_ID') or organisation_id).strip().upper(),
                         "email": admin.get('EMAIL'),
                         "full_name": admin.get('FULL_NAME') or admin.get('USERNAME'),
                         "permissions_scope": admin.get('PERMISSIONS_SCOPE'),
@@ -365,13 +369,16 @@ def authenticate_admin_from_db(username: str, password: str) -> Optional[dict]:
         logger.error(f"Error authenticating admin from database: {e}")
     return None
 
-def authenticate_user_from_db(username: str, password: str) -> Optional[dict]:
-    """Authenticate user strictly from Snowflake CTTC_MOCK_USER_DATA table."""
+def authenticate_user_from_db(
+    username: str, password: str, schema_name: Optional[str] = None, organisation_id: str = "CTTC"
+) -> Optional[dict]:
+    """Authenticate user strictly from Snowflake CTTC_MOCK_USER_DATA table in target schema."""
+    target_schema = (schema_name or SF_SCHEMA).strip().upper()
     try:
         if snowflake_conn and snowflake_conn.is_connected():
             query = f"""
-            SELECT * FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_USER_DATA
-            WHERE UPPER(USER_ID) = UPPER(%s) OR LOWER(USER_EMAIL) = LOWER(%s)
+            SELECT * FROM {SF_DATABASE}.{target_schema}.CTTC_MOCK_USER_DATA
+            WHERE UPPER(USER_ID) = UPPER(%s) OR (USER_EMAIL IS NOT NULL AND USER_EMAIL != '' AND LOWER(USER_EMAIL) = LOWER(%s))
             """
             results = snowflake_conn.execute_query(query, (username, username))
             if results:
@@ -386,6 +393,7 @@ def authenticate_user_from_db(username: str, password: str) -> Optional[dict]:
                     return {
                         "username": user.get('USER_ID'),
                         "role": "user",
+                        "organisation_id": str(user.get('ORGANISATION_ID') or organisation_id).strip().upper(),
                         "email": user.get('USER_EMAIL'),
                         "full_name": user.get('NAME'),
                         "role_entity_id": user.get('USER_ID'),
@@ -395,13 +403,16 @@ def authenticate_user_from_db(username: str, password: str) -> Optional[dict]:
         logger.error(f"Error authenticating user from database: {e}")
     return None
 
-def authenticate_technician_from_db(username: str, password: str) -> Optional[dict]:
-    """Authenticate technician strictly from Snowflake CTTC_MOCK_TECHNICIAN_DATA table."""
+def authenticate_technician_from_db(
+    username: str, password: str, schema_name: Optional[str] = None, organisation_id: str = "CTTC"
+) -> Optional[dict]:
+    """Authenticate technician strictly from Snowflake CTTC_MOCK_TECHNICIAN_DATA table in target schema."""
+    target_schema = (schema_name or SF_SCHEMA).strip().upper()
     try:
         if snowflake_conn and snowflake_conn.is_connected():
             query = f"""
-            SELECT * FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
-            WHERE UPPER(TECHNICIAN_ID) = UPPER(%s) OR LOWER(EMAIL) = LOWER(%s)
+            SELECT * FROM {SF_DATABASE}.{target_schema}.CTTC_MOCK_TECHNICIAN_DATA
+            WHERE UPPER(TECHNICIAN_ID) = UPPER(%s) OR (EMAIL IS NOT NULL AND EMAIL != '' AND LOWER(EMAIL) = LOWER(%s))
             """
             results = snowflake_conn.execute_query(query, (username, username))
             if results:
@@ -418,6 +429,7 @@ def authenticate_technician_from_db(username: str, password: str) -> Optional[di
                     return {
                         "username": technician.get('TECHNICIAN_ID'),
                         "role": "technician",
+                        "organisation_id": str(technician.get('ORGANISATION_ID') or organisation_id).strip().upper(),
                         "email": technician.get('EMAIL'),
                         "full_name": technician.get('NAME'),
                         "role_entity_id": technician.get('TECHNICIAN_ID'),
@@ -427,8 +439,10 @@ def authenticate_technician_from_db(username: str, password: str) -> Optional[di
         logger.error(f"Error authenticating technician from database: {e}")
     return None
 
-def _snowflake_cttc_db_auth(username: str, password: str, requested_role: str) -> Optional[dict]:
-    """Verify credentials against Snowflake CTTC tables honoring requested role without overrides."""
+def _snowflake_cttc_db_auth(
+    username: str, password: str, requested_role: str, selected_organisation: Optional[str] = None
+) -> Optional[dict]:
+    """Verify credentials against Snowflake tenant tables honoring requested role & org isolation."""
     role_l = (requested_role or "user").strip().lower()
     lookup_order = {
         "admin": [("admin", authenticate_admin_from_db), ("technician", authenticate_technician_from_db), ("user", authenticate_user_from_db)],
@@ -436,12 +450,30 @@ def _snowflake_cttc_db_auth(username: str, password: str, requested_role: str) -
         "user": [("user", authenticate_user_from_db), ("technician", authenticate_technician_from_db), ("admin", authenticate_admin_from_db)],
     }.get(role_l, [("user", authenticate_user_from_db)])
 
-    for candidate_role, fn in lookup_order:
-        matched = fn(username, password)
-        if matched:
-            if candidate_role != role_l:
-                return {"role_mismatch": True, "actual_role": candidate_role}
-            return matched
+    # Resolve org -> schema targets; if caller picked an org on Login, check all active orgs
+    # (or matching orgs first so mismatch produces 403 org-mismatch rather than silent 401).
+    org_targets: List[Tuple[str, str]] = []
+    selected_clean = (selected_organisation or "").strip().upper()
+    if selected_clean and selected_clean in control_store.organisations:
+        org_info = control_store.organisations[selected_clean]
+        if org_info.get("status") == "ACTIVE":
+            org_targets.append((selected_clean, org_info["schema"]))
+    for oid, org_info in control_store.organisations.items():
+        if org_info.get("status") != "ACTIVE":
+            continue
+        pair = (oid, org_info["schema"])
+        if pair not in org_targets:
+            org_targets.append(pair)
+    if ("CTTC", SF_SCHEMA.strip().upper()) not in org_targets:
+        org_targets.append(("CTTC", SF_SCHEMA.strip().upper()))
+
+    for org_id, schema_name in org_targets:
+        for candidate_role, fn in lookup_order:
+            matched = fn(username, password, schema_name=schema_name, organisation_id=org_id)
+            if matched:
+                if candidate_role != role_l:
+                    return {"role_mismatch": True, "actual_role": candidate_role}
+                return matched
     return None
 
 control_store.set_db_authenticator(_snowflake_cttc_db_auth)
@@ -646,6 +678,7 @@ async def login(login_request: dict, request: Request):
             password=password,
             requested_role=requested_role,
             ip_address=get_client_ip(request),
+            selected_organisation=selected_org or None,
         )
         if selected_org and selected_org != ctx.organisation_id:
             audit_logger.record(
@@ -3399,14 +3432,21 @@ def create_ticket(request: TicketCreateRequest, http_request: Request, ctx: Tena
 
         insert_query = f"""
             INSERT INTO {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS (
+                TICKET_UID, ORGANISATION_ID,
                 TICKETNUMBER, TITLE, DESCRIPTION, TICKETTYPE, TICKETCATEGORY,
                 ISSUETYPE, SUBISSUETYPE, DUEDATETIME, PRIORITY, STATUS, RESOLUTION,
                 TECHNICIANEMAIL, TECHNICIAN_ID, USEREMAIL, USERID, PHONENUMBER,
                 CREATED_AT, ASSIGNED_AT
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                      CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP())
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                      SYSDATE(), SYSDATE())
         """
+        ticket_uid_val = result.get("ticket_uid")
+        if not ticket_uid_val:
+            import uuid as _uuid
+            ticket_uid_val = str(_uuid.uuid4())
         params = (
+            ticket_uid_val,
+            ctx.organisation_id,
             ticket_number,
             request.title,
             request.description,
@@ -4685,8 +4725,8 @@ async def create_enterprise_admin_user(admin_data: dict, ctx: TenantContext = De
                 WHEN MATCHED THEN
                     UPDATE SET EMAIL = s.EMAIL, FULL_NAME = s.FULL_NAME, ROLE = s.ROLE, PERMISSIONS_SCOPE = s.PERMISSIONS_SCOPE, DEPARTMENT = s.DEPARTMENT, PHONE_NUMBER = s.PHONE_NUMBER, STATUS = s.STATUS, PASSWORD_HASH = s.PASSWORD_HASH
                 WHEN NOT MATCHED THEN
-                    INSERT (ADMIN_ID, ORGANISATION_ID, USERNAME, EMAIL, FULL_NAME, ROLE, PERMISSIONS_SCOPE, DEPARTMENT, PHONE_NUMBER, STATUS, PASSWORD_HASH)
-                    VALUES (s.ADMIN_ID, %s, s.USERNAME, s.EMAIL, s.FULL_NAME, s.ROLE, s.PERMISSIONS_SCOPE, s.DEPARTMENT, s.PHONE_NUMBER, s.STATUS, s.PASSWORD_HASH)
+                    INSERT (ADMIN_ID, ORGANISATION_ID, USERNAME, EMAIL, FULL_NAME, ROLE, PERMISSIONS_SCOPE, DEPARTMENT, PHONE_NUMBER, STATUS, PASSWORD_HASH, CREATED_AT)
+                    VALUES (s.ADMIN_ID, %s, s.USERNAME, s.EMAIL, s.FULL_NAME, s.ROLE, s.PERMISSIONS_SCOPE, s.DEPARTMENT, s.PHONE_NUMBER, s.STATUS, s.PASSWORD_HASH, SYSDATE())
             """
             with snowflake_conn.conn.cursor() as cur:
                 cur.execute(ins_sql, (
@@ -4774,8 +4814,8 @@ async def create_admin_user(user_data: dict, ctx: TenantContext = Depends(_requi
     if snowflake_conn and snowflake_conn.is_connected():
         try:
             ins_sql = f"""
-                INSERT INTO {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_USER_DATA (USER_ID, ORGANISATION_ID, NAME, USER_EMAIL, USER_PHONENUMBER, PASSWORD_HASH)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                INSERT INTO {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_USER_DATA (USER_ID, ORGANISATION_ID, NAME, USER_EMAIL, USER_PHONENUMBER, PASSWORD_HASH, CREATED_AT)
+                VALUES (%s, %s, %s, %s, %s, %s, SYSDATE())
             """
             with snowflake_conn.conn.cursor() as cur:
                 cur.execute(ins_sql, (

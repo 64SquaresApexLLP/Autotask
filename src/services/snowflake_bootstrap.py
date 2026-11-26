@@ -145,6 +145,30 @@ def ensure_v3_snowflake_bootstrap(
         except Exception as exc:
             summary["failed_statements"].append(f"RECREATE_ORG_64SQUARES: {exc}")
 
+    # Heal any empty V3 tables whose CREATED_AT/UPDATED_AT default used 2-arg CONVERT_TIMEZONE
+    # (which returns TIMESTAMP_TZ instead of TIMESTAMP_NTZ in Snowflake) before running IF NOT EXISTS DDL.
+    try:
+        if getattr(conn, "conn", None):
+            with conn.conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT DISTINCT TABLE_SCHEMA, TABLE_NAME "
+                    f"FROM {db_clean}.INFORMATION_SCHEMA.COLUMNS "
+                    "WHERE TABLE_SCHEMA IN ('CONTROL', 'ORG_64SQUARES', 'CTTC') "
+                    "  AND COLUMN_DEFAULT ILIKE '%CONVERT_TIMEZONE%'"
+                )
+                bad_tables = cur.fetchall() or []
+                for row in bad_tables:
+                    t_schema, t_name = str(row[0]).strip().upper(), str(row[1]).strip().upper()
+                    if not _SAFE_IDENT_RE.match(t_schema) or not _SAFE_IDENT_RE.match(t_name):
+                        continue
+                    cur.execute(f"SELECT COUNT(*) FROM {db_clean}.{t_schema}.{t_name}")
+                    cnt_row = cur.fetchone()
+                    if cnt_row and int(cnt_row[0]) == 0:
+                        cur.execute(f"DROP TABLE IF EXISTS {db_clean}.{t_schema}.{t_name}")
+                        summary["executed_statements"] += 1
+    except Exception as heal_exc:
+        logger.warning(f"Timestamp-default self-heal skipped/warning: {heal_exc}")
+
     migration_files = [
         project_root / "migrations" / "v3_01_control_schema.sql",
         project_root / "migrations" / "v3_02_tenant_schemas.sql",

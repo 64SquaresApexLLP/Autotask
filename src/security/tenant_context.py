@@ -442,10 +442,10 @@ class ControlSessionStore:
             except Exception as ex:
                 logger.warning("Failed reading CTTC admin CSV during baseline seed: %s", ex)
 
-        # Register 64 Squares isolated tenant schema and features
+        # Register LKB isolated tenant schema (ORG_64SQUARES) and features
         self.register_organisation(
             organisation_id="64_SQUARES",
-            organisation_name="64 Squares",
+            organisation_name="LKB",
             data_schema="ORG_64SQUARES",
             reporting_schema="ORG_64SQUARES_REPORTING",
             status="ACTIVE",
@@ -461,7 +461,7 @@ class ControlSessionStore:
             timezone_name="Asia/Kolkata",
         )
 
-        # Seed local/dev 64 Squares accounts only outside production (unless ORG64_DEV_BOOTSTRAP=true)
+        # Seed local/dev LKB accounts only outside production (unless ORG64_DEV_BOOTSTRAP=true)
         env_mode = os.getenv("ENVIRONMENT", os.getenv("APP_ENV", "development")).strip().lower()
         if env_mode != "production" or os.getenv("ORG64_DEV_BOOTSTRAP", "").strip().lower() == "true":
             dev_64squares = [
@@ -469,7 +469,7 @@ class ControlSessionStore:
                     str(uuid.uuid5(uuid.NAMESPACE_DNS, "64squares:admin:ops_admin")),
                     "ops64_admin",
                     "ops-admin@64squares-tenant.example",
-                    "64 Squares Platform Admin",
+                    "LKB Platform Admin",
                     "admin",
                     os.getenv("ORG64_ADMIN_INIT_PASSWORD") or "Org64Admin!2026",
                     "ADM-64-001",
@@ -481,7 +481,7 @@ class ControlSessionStore:
                     str(uuid.uuid5(uuid.NAMESPACE_DNS, "64squares:tech:engineer1")),
                     "tech64_priya",
                     "priya.ops@64squares-tenant.example",
-                    "Priya Nair (64 Squares Support Engineer)",
+                    "Priya Nair (LKB Support Engineer)",
                     "technician",
                     os.getenv("ORG64_TECH_INIT_PASSWORD") or "Org64Tech!2026",
                     "TECH-64-01",
@@ -547,6 +547,7 @@ class ControlSessionStore:
         password: str,
         requested_role: str,
         ip_address: Optional[str] = None,
+        selected_organisation: Optional[str] = None,
     ) -> TenantContext:
         """
         Authenticate user credentials strictly against CONTROL + authorised role records.
@@ -676,16 +677,20 @@ class ControlSessionStore:
                             raise AuthorizationError(f"User is not authorised for role '{role_l}'")
                 raise AuthenticationError("Incorrect username or password")
 
-        # Optional live Snowflake CTTC DB fallback lookup (preserves existing Snowflake-only accounts inside CTTC)
+        # Optional live Snowflake tenant DB fallback lookup (preserves Snowflake-persisted accounts across restarts)
         if self._db_authenticator:
-            db_user = self._db_authenticator(u_clean, p_clean, role_l)
+            try:
+                db_user = self._db_authenticator(u_clean, p_clean, role_l, selected_organisation=selected_organisation)
+            except TypeError:
+                db_user = self._db_authenticator(u_clean, p_clean, role_l)
             if db_user:
                 if db_user.get("role_mismatch"):
                     raise AuthorizationError(f"User is not authorised for role '{role_l}'")
-                # Register dynamically into CTTC identity map so subsequent session validation works seamlessly
-                org_id = "CTTC"
+                org_id = str(db_user.get("organisation_id") or selected_organisation or "CTTC").strip().upper()
+                if org_id not in self.organisations:
+                    raise AuthorizationError(f"Unknown organisation '{org_id}'")
                 iid = self.register_account(
-                    identity_id=f"id-sf-{role_l}-{db_user['username'].lower()}",
+                    identity_id=f"id-sf-{org_id.lower()}-{role_l}-{db_user['username'].lower()}",
                     organisation_id=org_id,
                     username=db_user["username"],
                     email=db_user.get("email") or "",

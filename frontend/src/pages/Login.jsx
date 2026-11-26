@@ -6,7 +6,7 @@ import { authService } from '../services/authService.js';
 
 const DEFAULT_ORGANISATIONS = [
   { organisation_id: 'CTTC', organisation_name: 'CTTC' },
-  { organisation_id: '64_SQUARES', organisation_name: '64 Squares' },
+  { organisation_id: '64_SQUARES', organisation_name: 'LKB' },
 ];
 
 const Login = () => {
@@ -29,7 +29,7 @@ const Login = () => {
         }
       })
       .catch(() => {
-        // Keep safe default CTTC / 64 Squares options if backend is still starting
+        // Keep safe default CTTC / LKB options if backend is still starting
       });
     return () => { mounted = false; };
   }, []);

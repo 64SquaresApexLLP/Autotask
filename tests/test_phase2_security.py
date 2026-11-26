@@ -209,13 +209,15 @@ def test_organisation_spoofing_rejected():
     # Public non-sensitive organisation selector endpoint lists active tenants
     org_list_resp = client.get("/auth/organisations")
     assert org_list_resp.status_code == 200
-    org_ids = [o["organisation_id"] for o in org_list_resp.json()["organisations"]]
-    assert "CTTC" in org_ids and "64_SQUARES" in org_ids
+    org_map = {o["organisation_id"]: o["organisation_name"] for o in org_list_resp.json()["organisations"]}
+    assert "CTTC" in org_map and "64_SQUARES" in org_map
+    assert org_map["64_SQUARES"] == "LKB"
 
-    # Valid 64 Squares local/dev login works with selected_organisation="64_SQUARES"
+    # Valid LKB local/dev login works with selected_organisation="64_SQUARES"
     sq_login = _login("ops64_admin", "Org64Admin!2026", role="admin", extra={"selected_organisation": "64_SQUARES"})
     assert sq_login.status_code == 200
     assert sq_login.json()["user"]["organisation_id"] == "64_SQUARES"
+    assert sq_login.json()["user"]["organisation_name"] == "LKB"
     assert sq_login.json()["user"]["features"]["ont_truck_roll"] is False
 
     token = _login("admin", "admin", role="admin").json()["access_token"]

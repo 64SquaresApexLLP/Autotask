@@ -1671,10 +1671,11 @@ class AssignmentAgentIntegration:
                     continue
 
             if technicians:
-                logger.info(f"Retrieved {len(technicians)} technicians from {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA with schedules")
+                logger.info(f"Retrieved {len(technicians)} technicians from {SF_DATABASE}.{schema_name}.CTTC_MOCK_TECHNICIAN_DATA with schedules")
                 return technicians
-            else:
+            elif org_id == "CTTC":
                 return self._get_fallback_technicians_from_csv()
+            return []
 
         except Exception as e:
             logger.warning(f"Error querying technician table: {str(e)}, falling back to local CSV")
@@ -2127,18 +2128,20 @@ class AssignmentAgentIntegration:
     # WORKLOAD MANAGEMENT FUNCTIONS
     # ========================================
 
-    def update_technician_workload(self, technician_id: str, increment: int = 1) -> bool:
+    def update_technician_workload(self, technician_id: str, increment: int = 1, tenant_context=None) -> bool:
         """
         Update technician workload in the database by incrementing/decrementing the current workload
 
         Args:
             technician_id (str): ID of the technician to update
             increment (int): Amount to increment workload by (can be negative for decrement)
+            tenant_context: Optional TenantContext scoping target Snowflake schema
 
         Returns:
             bool: True if update was successful, False otherwise
         """
         cursor = None
+        schema_name = tenant_context.schema if tenant_context is not None else SF_SCHEMA
         try:
             if not self.db_connection.conn:
                 logger.error("No active Snowflake connection available")
@@ -2148,7 +2151,7 @@ class AssignmentAgentIntegration:
 
             # Update the current workload by incrementing it (cast to integer)
             update_query = f"""
-            UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
+            UPDATE {SF_DATABASE}.{schema_name}.CTTC_MOCK_TECHNICIAN_DATA
             SET CURRENT_WORKLOAD = CAST(CURRENT_WORKLOAD + %s AS INTEGER)
             WHERE TECHNICIAN_ID = %s
             """
@@ -3041,7 +3044,9 @@ class AssignmentAgentIntegration:
 
             # Step 7: Update technician workload (+1) for successful assignment
             logger.info("Updating technician workload...")
-            workload_updated = self.update_technician_workload(best_candidate.technician.technician_id, 1)
+            workload_updated = self.update_technician_workload(
+                best_candidate.technician.technician_id, 1, tenant_context=tenant_context
+            )
             if workload_updated:
                 logger.info(f"Incremented workload for {best_candidate.technician.name} "
                            f"from {best_candidate.technician.current_workload} to {best_candidate.technician.current_workload + 1}")
@@ -3049,7 +3054,7 @@ class AssignmentAgentIntegration:
                 logger.warning(f"Failed to update workload for {best_candidate.technician.name}")
 
             # Step 8: Create and return successful assignment response
-            assignment_response = self._create_assignment_response(ticket, best_candidate)
+            assignment_response = self._create_assignment_response(ticket, best_candidate, tenant_context=tenant_context)
             logger.info(f"Successfully assigned ticket {ticket.ticket_id} to {best_candidate.technician.name} "
                        f"(Tier {best_candidate.priority_tier}: {self.priority_tiers[best_candidate.priority_tier]})")
 
