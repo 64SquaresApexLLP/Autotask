@@ -34,9 +34,14 @@ const AdminDashboard = () => {
   const [refreshing, setRefreshing] = useState(false);
   const [usersCount, setUsersCount] = useState(0);
   const [techsCount, setTechsCount] = useState(0);
+  const [techniciansList, setTechniciansList] = useState([]);
   const [ticketsData, setTicketsData] = useState(null);
   const [mttrData, setMttrData] = useState(null);
   const [error, setError] = useState('');
+
+  const hasOntology = user?.features?.network_ontology !== undefined
+    ? Boolean(user.features.network_ontology)
+    : (user?.organisation_id === 'CTTC');
 
   const loadDashboardData = async (isSilent = false) => {
     try {
@@ -56,10 +61,12 @@ const AdminDashboard = () => {
       const resT = allTicketsRes.length > 0 
         ? allTicketsRes.filter(t => ['resolved', 'closed'].includes((t.status || '').toLowerCase())).length 
         : (masterTicketsRes?.resolved_count || 0);
-      const rate = totalT > 0 ? Math.round((resT / totalT) * 100) : 100;
+      const rate = totalT > 0 ? Math.round((resT / totalT) * 100) : 0;
 
+      const techItems = Array.isArray(techsRes?.technicians) ? techsRes.technicians : [];
       setUsersCount(usersRes.total || (usersRes.users?.length || 0));
-      setTechsCount(techsRes.total || (techsRes.technicians?.length || 0));
+      setTechsCount(techsRes.total || techItems.length);
+      setTechniciansList(techItems);
       setTicketsData({
         total_tickets: totalT,
         resolved_count: resT,
@@ -158,9 +165,9 @@ const AdminDashboard = () => {
                   <p className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Technicians & Shifts</p>
                   <h3 className="text-2xl font-bold text-gray-900 mt-1">{techsCount}</h3>
                   <p className="text-xs text-blue-600 font-medium mt-0.5 flex items-center gap-1">
-                    <span>3 Active Shifts</span>
+                    <span>{new Set(techniciansList.map(t => t.primary_shift).filter(Boolean)).size} Active Shifts</span>
                     <span className="text-gray-400">•</span>
-                    <span>2 On-Call</span>
+                    <span>{techniciansList.filter(t => String(t.on_call_status || '').toLowerCase() === 'active').length} On-Call</span>
                   </p>
                 </div>
                 <div className="w-12 h-12 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center group-hover:scale-110 transition-transform">
@@ -193,10 +200,14 @@ const AdminDashboard = () => {
                   <h3 className="text-2xl font-bold text-gray-900 mt-1">
                     {(() => {
                       const fmt = formatMttrValue(mttrData?.global_mttr_hours);
-                      return fmt ? `${fmt.value}${fmt.unit === 'min' ? 'm' : 'h'}` : '3.8h';
+                      return fmt ? `${fmt.value}${fmt.unit === 'min' ? 'm' : 'h'}` : '—';
                     })()}
                   </h3>
-                 
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    {mttrData?.global_mttr_hours !== null && mttrData?.global_mttr_hours !== undefined
+                      ? `SLA Target: ${mttrData?.target_mttr_hours ?? 8}h`
+                      : 'No resolved tickets yet'}
+                  </p>
                 </div>
                 <div className="w-12 h-12 rounded-xl bg-purple-50 text-purple-600 flex items-center justify-center group-hover:scale-110 transition-transform">
                   <Timer className="w-6 h-6" />
@@ -224,39 +235,38 @@ const AdminDashboard = () => {
                     <Clock className="w-5 h-5 text-[#00ABE4]" />
                     <h3 className="text-base font-bold text-gray-900">Active Shift Capacity</h3>
                   </div>
-                  <span className="text-xs font-semibold text-gray-500">24/7 Coverage</span>
+                  <span className="text-xs font-semibold text-gray-500">
+                    {techniciansList.length > 0 ? `${techniciansList.length} Configured` : 'No Technicians'}
+                  </span>
                 </div>
                 
                 <div className="space-y-4">
-                  <div className="p-3.5 rounded-lg border border-gray-100 bg-gray-50 flex items-center justify-between">
-                    <div>
-                      <h4 className="text-sm font-semibold text-gray-800">🌅 Morning Shift (08:00 - 16:00)</h4>
-                      <p className="text-xs text-gray-500 mt-0.5">Primary queue triage & EVPN deployment</p>
-                    </div>
-                    <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-blue-100 text-blue-800">
-                      4 Techs Assigned
-                    </span>
-                  </div>
-
-                  <div className="p-3.5 rounded-lg border border-gray-100 bg-gray-50 flex items-center justify-between">
-                    <div>
-                      <h4 className="text-sm font-semibold text-gray-800">☀️ Afternoon Shift (14:00 - 22:00)</h4>
-                      <p className="text-xs text-gray-500 mt-0.5">Hardware maintenance & software updates</p>
-                    </div>
-                    <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
-                      3 Techs Assigned
-                    </span>
-                  </div>
-
-                  <div className="p-3.5 rounded-lg border border-gray-100 bg-gray-50 flex items-center justify-between">
-                    <div>
-                      <h4 className="text-sm font-semibold text-gray-800">🌙 Night Shift (22:00 - 06:00)</h4>
-                      <p className="text-xs text-gray-500 mt-0.5">Emergency optical outage & on-call dispatch</p>
-                    </div>
-                    <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-purple-100 text-purple-800">
-                      2 Techs Assigned
-                    </span>
-                  </div>
+                  {(() => {
+                    const shiftCounts = {};
+                    techniciansList.forEach((tech) => {
+                      const sName = tech.primary_shift || 'Standard Shift (09:00 - 17:00)';
+                      shiftCounts[sName] = (shiftCounts[sName] || 0) + 1;
+                    });
+                    const entries = Object.entries(shiftCounts);
+                    if (entries.length === 0) {
+                      return (
+                        <div className="p-4 rounded-lg border border-gray-100 bg-gray-50 text-center text-sm text-gray-500">
+                          No technician shifts configured yet for {user?.organisation_name || 'this organisation'}.
+                        </div>
+                      );
+                    }
+                    return entries.map(([shiftLabel, count]) => (
+                      <div key={shiftLabel} className="p-3.5 rounded-lg border border-gray-100 bg-gray-50 flex items-center justify-between">
+                        <div>
+                          <h4 className="text-sm font-semibold text-gray-800">{shiftLabel}</h4>
+                          <p className="text-xs text-gray-500 mt-0.5">Organisation roster coverage</p>
+                        </div>
+                        <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-blue-100 text-blue-800">
+                          {count} {count === 1 ? 'Tech Assigned' : 'Techs Assigned'}
+                        </span>
+                      </div>
+                    ));
+                  })()}
                 </div>
               </div>
 
@@ -269,45 +279,60 @@ const AdminDashboard = () => {
                       <h3 className="text-base font-bold text-gray-900">System Health & SLA Status</h3>
                     </div>
                     <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
-                      All Systems Optimal
+                      Tenant Isolated
                     </span>
                   </div>
 
                   <div className="space-y-3">
                     <div className="flex items-center justify-between text-sm py-2 border-b border-gray-100">
-                      <span className="text-gray-600">Snowflake Database Connection</span>
-                      <span className="font-semibold text-emerald-600 flex items-center gap-1">
-                        <CheckCircle2 className="w-4 h-4" /> Connected
+                      <span className="text-gray-600">Organisation Scope</span>
+                      <span className="font-semibold text-gray-900">
+                        {user?.organisation_name || user?.organisation_id || 'Unknown'}
                       </span>
                     </div>
 
                     <div className="flex items-center justify-between text-sm py-2 border-b border-gray-100">
-                      <span className="text-gray-600">Snowflake Cortex AI LLM</span>
+                      <span className="text-gray-600">AI Resolution Engine</span>
                       <span className="font-semibold text-blue-600 flex items-center gap-1">
-                        <Zap className="w-4 h-4" /> llama3.1-70b (Active)
+                        <Zap className="w-4 h-4" /> Snowflake Cortex (llama3.1-70b)
                       </span>
                     </div>
 
                     <div className="flex items-center justify-between text-sm py-2 border-b border-gray-100">
-                      <span className="text-gray-600">Network Topology Nodes</span>
-                      <span className="font-semibold text-gray-900">1,190 Nodes & 1,511 Links</span>
+                      <span className="text-gray-600">SLA Compliance Rate</span>
+                      <span className="font-semibold text-gray-900">
+                        {mttrData?.sla_compliance_rate !== null && mttrData?.sla_compliance_rate !== undefined
+                          ? `${mttrData.sla_compliance_rate}%`
+                          : '—'}
+                      </span>
                     </div>
 
                     <div className="flex items-center justify-between text-sm py-2">
-                      <span className="text-gray-600">Active Defect Radar Alerts</span>
-                      <span className="font-semibold text-amber-600">4 Core Findings</span>
+                      <span className="text-gray-600">Audited Tickets</span>
+                      <span className="font-semibold text-gray-900">
+                        {mttrData?.total_audited_tickets ?? ticketsData?.resolved_count ?? 0}
+                      </span>
                     </div>
                   </div>
                 </div>
 
                 <div className="mt-4 pt-3 border-t border-gray-100 flex items-center justify-between">
-                  <span className="text-xs text-gray-500">AutoTask Enterprise v2.4</span>
-                  <button 
-                    onClick={() => navigate('/technician/ontology')}
-                    className="text-xs font-semibold text-[#00ABE4] hover:underline cursor-pointer"
-                  >
-                    Open Network Topology &rarr;
-                  </button>
+                  <span className="text-xs text-gray-500">AutoTask Multi-Tenant V3</span>
+                  {hasOntology ? (
+                    <button 
+                      onClick={() => navigate('/technician/ontology')}
+                      className="text-xs font-semibold text-[#00ABE4] hover:underline cursor-pointer"
+                    >
+                      Open Network Topology &rarr;
+                    </button>
+                  ) : (
+                    <button 
+                      onClick={() => navigate('/admin/wider-mttr')}
+                      className="text-xs font-semibold text-[#00ABE4] hover:underline cursor-pointer"
+                    >
+                      Open MTTR Reports &rarr;
+                    </button>
+                  )}
                 </div>
               </div>
 

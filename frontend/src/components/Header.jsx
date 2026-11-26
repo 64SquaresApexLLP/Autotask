@@ -200,6 +200,11 @@ const Header = ({ onRefresh, isRefreshing = false }) => {
             <span className="hidden sm:inline text-xs font-medium text-gray-400 tracking-wide">
               by InnoSquares
             </span>
+            {user?.organisation_name && (
+              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 text-[#00ABE4] border border-blue-200">
+                {user.organisation_name}
+              </span>
+            )}
           </div>
         </div>
 

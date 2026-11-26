@@ -80,7 +80,7 @@ const UserDashboard = () => {
             (userName && tReqName === userName) ||
             (userName && tEmail === userName);
         });
-        userTickets = matching.length > 0 ? matching : allTickets;
+        userTickets = matching;
       }
 
       setTickets(userTickets || []);
@@ -118,7 +118,7 @@ const UserDashboard = () => {
       const ticketData = {
         ...formData,
         due_date: formData.due_date || defaultDueDate,
-        user_email: formData.user_email || user?.email || user?.username || 'customer@cttc.net',
+        user_email: formData.user_email || user?.email || user?.username || '',
         requester_name: formData.requester_name || user?.full_name || user?.username || 'Customer',
         phone_number: formData.phone_number || user?.phone_number || user?.phone || ''
       };

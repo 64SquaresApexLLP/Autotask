@@ -46,6 +46,13 @@ export const authService = {
   },
 
   /**
+   * Fetch active organisations for login UI selector.
+   */
+  async getOrganisations() {
+    return await apiService.get(API_ENDPOINTS.AUTH.ORGANISATIONS);
+  },
+
+  /**
    * Manually request a new access token using the stored refresh token.
    * Normally this is called automatically by ApiService on 401 responses,
    * but you can call it proactively if needed.

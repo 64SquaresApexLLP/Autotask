@@ -51,11 +51,11 @@ const AdminUsers = () => {
     role: 'user'
   });
 
-  const loadUsers = async (isSilent = false) => {
+  const loadUsers = async (isSilent = false, preserveAlerts = false) => {
     try {
       if (!isSilent) setLoading(true);
       else setRefreshing(true);
-      setError('');
+      if (!preserveAlerts) setError('');
 
       const [usersRes, allTicketsRes] = await Promise.all([
         adminService.getUsers().catch(() => ({ users: [], total: 0 })),
@@ -117,8 +117,14 @@ const AdminUsers = () => {
 
     try {
       setLoading(true);
-      await adminService.createUser(newUserForm);
-      setSuccessMessage(`User ${newUserForm.full_name} created successfully!`);
+      setError('');
+      setSuccessMessage('');
+      const res = await adminService.createUser(newUserForm);
+      if (res?.snowflake_persisted === false) {
+        setError(res.message || 'User saved in session only — Snowflake DB is disconnected.');
+      } else {
+        setSuccessMessage(res?.message || `User ${newUserForm.full_name} created successfully!`);
+      }
       setShowAddModal(false);
       setNewUserForm({
         username: '',
@@ -129,7 +135,7 @@ const AdminUsers = () => {
         department: 'Customer Support',
         role: 'user'
       });
-      loadUsers(true);
+      loadUsers(true, true);
     } catch (err) {
       setError(err.message || 'Failed to create user.');
     } finally {

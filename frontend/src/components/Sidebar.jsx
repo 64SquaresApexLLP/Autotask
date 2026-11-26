@@ -5,6 +5,12 @@ import { NavLink } from 'react-router-dom';
 
 const Sidebar = () => {
   const { user } = useAuth();
+  const hasFeature = (featureKey) => {
+    if (!user?.features || typeof user.features[featureKey] === 'undefined') {
+      return !user?.organisation_id || user.organisation_id === 'CTTC';
+    }
+    return Boolean(user.features[featureKey]);
+  };
 
   const userMenuItems = [
     { icon: FileText, label: 'Submit Request', path: '/user' },
@@ -15,7 +21,7 @@ const Sidebar = () => {
   const technicianMenuItems = [
     { icon: Wrench, label: 'Dashboard', path: '/technician/dashboard' },
     { icon: List, label: 'My Tickets', path: '/technician/my-tickets' },
-    { icon: Network, label: 'Network Ontology', path: '/technician/ontology' },
+    ...(hasFeature('network_ontology') ? [{ icon: Network, label: 'Network Ontology', path: '/technician/ontology' }] : []),
     { icon: Timer, label: 'MTTR Report', path: '/technician/mttr-report' },
   ];
 
@@ -24,8 +30,8 @@ const Sidebar = () => {
     { icon: Wrench, label: 'Technicians & Shifts', path: '/admin/technicians' },
     { icon: Users, label: 'User Management', path: '/admin/users' },
     { icon: Timer, label: 'Reports', path: '/admin/wider-mttr' },
-    { icon: Truck, label: 'ONT Truck Roll Report', path: '/admin/ont-truck-roll' },
-    { icon: Network, label: 'Network Ontology', path: '/technician/ontology' }
+    ...(hasFeature('ont_truck_roll') ? [{ icon: Truck, label: 'ONT Truck Roll Report', path: '/admin/ont-truck-roll' }] : []),
+    ...(hasFeature('network_ontology') ? [{ icon: Network, label: 'Network Ontology', path: '/technician/ontology' }] : [])
   ];
 
   const menuItems = user?.role === 'admin' 

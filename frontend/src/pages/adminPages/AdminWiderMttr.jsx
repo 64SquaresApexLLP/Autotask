@@ -60,6 +60,8 @@ const AdminWiderMttr = () => {
   const targetMttr    = mttrData?.target_mttr_hours ?? null;
   const slaRate       = mttrData?.sla_compliance_rate ?? null;
   const auditedCount  = mttrData?.total_audited_tickets ?? null;
+  const resolvedEverAllTime = mttrData?.resolved_ever_all_time ?? null;
+  const unverifiedClosed = mttrData?.unverified_closed_count ?? 0;
 
   // MTTR display helpers — sub-hour durations render as minutes.
   const fmtMttrText = (hours) => {
@@ -257,14 +259,18 @@ ${(mttrData.technician_leaderboard || []).map((t, idx) => `  #${idx + 1} ${t.nam
                 </div>
               </div>
 
-              {/* 3. Total Audited Tickets */}
+              {/* 3. Total Audited / Resolved Ever Tickets */}
               <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-5 flex items-center justify-between">
                 <div>
-                  <p className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Audited Tickets</p>
+                  <p className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Resolved Ever (All Time)</p>
                   <h3 className="text-2xl font-bold text-gray-900 mt-1">
-                    {auditedCount !== null ? auditedCount : '—'}
+                    {resolvedEverAllTime !== null ? resolvedEverAllTime : (auditedCount !== null ? auditedCount : '—')}
                   </h3>
-                  <p className="text-xs text-gray-500 mt-0.5">Historical resolution cycles</p>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    {unverifiedClosed > 0
+                      ? `${unverifiedClosed} legacy closed missing resolution evidence`
+                      : 'Verified resolution lifecycle count'}
+                  </p>
                 </div>
                 <div className="w-11 h-11 rounded-xl bg-blue-50 text-[#00ABE4] flex items-center justify-center">
                   <Zap className="w-5 h-5" />

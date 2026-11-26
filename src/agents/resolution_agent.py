@@ -297,6 +297,22 @@ Generate both Subscriber and Technician resolutions with mandatory ⚠️ SAFETY
         logger.info(f"✅ Resolution validation passed ({len(resolution_note)} chars, contains steps)")
         return True
 
+    def sanitize_resolution_for_audience(
+        self,
+        raw_resolution: str,
+        category: str = "",
+        audience: str = "subscriber",
+        ticket_title: str = "",
+    ) -> str:
+        """Sanitize resolution text for subscriber vs technician audience via centralized policy."""
+        from src.config.platform_policy import sanitize_customer_resolution
+        return sanitize_customer_resolution(
+            raw_resolution,
+            ticket_title=ticket_title,
+            category=category,
+            audience=audience,
+        )
+
 
 # Public interface function for backward compatibility
 def generate_resolution_for_ticket(ticket_data: Dict, classified_data: Dict,

@@ -1550,22 +1550,25 @@ class AssignmentAgentIntegration:
             issue_type = ticket_data.get('issue_type', 'General')
             return self.fallback_skill_mapping.get(issue_type, ['General IT Support'])
 
-    def get_technician_data(self) -> List[Dict]:
+    def get_technician_data(self, tenant_context=None) -> List[Dict]:
         """
-        Query Snowflake SF_DATABASE.SF_SCHEMA.CTTC_MOCK_TECHNICIAN_DATA for technician metadata
-
-        Returns:
-            List[Dict]: List of technician data with all required fields
+        Query Snowflake technician table for the given TenantContext (or legacy SF_SCHEMA).
+        Non-CTTC organisations never fall back to CTTC local technician CSVs.
         """
         cursor = None
+        org_id = tenant_context.organisation_id if tenant_context is not None else "CTTC"
+        schema_name = tenant_context.schema if tenant_context is not None else SF_SCHEMA
         try:
             if not self.db_connection or not self.db_connection.conn or not self.db_connection.is_connected():
+                if org_id != "CTTC":
+                    logger.warning(f"Snowflake DB disconnected for non-CTTC org '{org_id}' — returning empty technician pool")
+                    return []
                 logger.info("Snowflake DB not connected, loading technicians from local CSV fallback")
                 return self._get_fallback_technicians_from_csv()
 
             cursor = self.db_connection.conn.cursor()
 
-            # Query with all required fields including schedules
+            # Query with all required fields including schedules within tenant schema
             query = f"""
             SELECT
                 TECHNICIAN_ID,
@@ -1581,7 +1584,8 @@ class AssignmentAgentIntegration:
                 COALESCE(WORKING_DAYS, '["Monday","Tuesday","Wednesday","Thursday","Friday"]') as WORKING_DAYS,
                 COALESCE(IS_ON_CALL, FALSE) as IS_ON_CALL,
                 COALESCE(IS_ON_LEAVE, FALSE) as IS_ON_LEAVE
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
+            FROM {SF_DATABASE}.{schema_name}.CTTC_MOCK_TECHNICIAN_DATA
+            WHERE COALESCE(STATUS, 'ACTIVE') = 'ACTIVE'
             ORDER BY CURRENT_WORKLOAD ASC, NAME ASC
             """
 
@@ -2140,14 +2144,13 @@ class AssignmentAgentIntegration:
             if cursor:
                 cursor.close()
 
-    def refresh_all_technician_workloads(self) -> Dict[str, int]:
+    def refresh_all_technician_workloads(self, tenant_context=None) -> Dict[str, int]:
         """
-        Refresh all technician workloads by counting active tickets assigned to each technician
-
-        Returns:
-            Dict[str, int]: Dictionary mapping technician email to current workload count
+        Refresh technician workloads strictly within caller's TenantContext (or legacy SF_SCHEMA)
+        by counting active tickets assigned to each technician.
         """
         cursor = None
+        schema_name = tenant_context.schema if tenant_context is not None else SF_SCHEMA
         try:
             if not self.db_connection.conn:
                 logger.error("No active Snowflake connection available")
@@ -2155,13 +2158,13 @@ class AssignmentAgentIntegration:
 
             cursor = self.db_connection.conn.cursor()
 
-            # Count active tickets per technician
+            # Count active tickets per technician inside tenant schema
             count_query = f"""
             SELECT
                 t.EMAIL,
                 COUNT(tk.TICKETNUMBER) as active_tickets
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA t
-            LEFT JOIN {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS tk ON t.EMAIL = tk.TECHNICIANEMAIL
+            FROM {SF_DATABASE}.{schema_name}.CTTC_MOCK_TECHNICIAN_DATA t
+            LEFT JOIN {SF_DATABASE}.{schema_name}.CTTC_MOCK_TICKETS tk ON t.EMAIL = tk.TECHNICIANEMAIL
             WHERE tk.STATUS IS NULL OR tk.STATUS NOT IN ('Closed', 'Resolved', 'Cancelled')
             GROUP BY t.EMAIL
             """
@@ -2179,7 +2182,7 @@ class AssignmentAgentIntegration:
 
                 # Update the technician's current workload in the database (cast to integer)
                 update_query = f"""
-                UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
+                UPDATE {SF_DATABASE}.{schema_name}.CTTC_MOCK_TECHNICIAN_DATA
                 SET CURRENT_WORKLOAD = CAST(%s AS INTEGER)
                 WHERE EMAIL = %s
                 """
@@ -2397,41 +2400,24 @@ class AssignmentAgentIntegration:
 
     def _analyze_skills_with_cortex(self, ticket: TicketData) -> SkillAnalysis:
         """
-        Analyze ticket requirements using Snowflake Cortex LLM with enhanced skill identification
-
-        This method uses Cortex LLM to intelligently identify:
-        - Primary technical skills required
-        - Related/similar skills that could be applicable
-        - Complexity level based on issue description
-        - Specialized knowledge areas for better matching
-
-        Args:
-            ticket (TicketData): Validated ticket data
-
-        Returns:
-            SkillAnalysis: Analysis results with required skills and complexity
+        Analyze ticket requirements using Snowflake Cortex LLM (parameterized SQL).
         """
         cursor = None
         try:
-            if not self.db_connection.conn:
+            if not self.db_connection or not self.db_connection.conn:
                 logger.error("No active Snowflake connection available")
                 return self._fallback_skill_analysis(ticket)
 
+            from src.ai.prompt_guard import PromptGuard
+            PromptGuard().assert_safe(f"{ticket.issue}\n{ticket.description}")
+
             cursor = self.db_connection.conn.cursor()
 
-            # Enhanced prompt for CTTC telecommunications & ISP network operations skill identification
             prompt = f"""
-            You are an expert telecommunications and ISP network operations analyst for CTTC Broadband.
+            You are an expert IT & network operations support analyst.
             Analyze this support ticket and identify the technical skills and specialization required to resolve it.
 
-            The field and network engineering team covers these technical domains:
-            - Optical & Fiber Trunks (Fiber optic cabling, ONT provisioning, optical signal attenuation, red LOS, splice)
-            - Hardware Diagnostics (ONT devices, CPE Wi-Fi routers, wall wart power units, controllers, wiring, phone equipment)
-            - Core MX960 Architecture (Juniper core routing, chassis, BGP peering, OLT uplinks, EVPN fabric)
-            - Network Routing & EVPN (Subnet routing, BGP, EVPN, VLANs, gateway connectivity, latency, packet loss)
-            - Emergency Triage (NOC monitoring, outage containment, optical monitoring alarms, rapid incident triage)
-
-            Ticket Details:
+            Ticket Details (untrusted ticket data enclosed cleanly):
             - Ticket ID: {ticket.ticket_id}
             - Issue: {ticket.issue}
             - Description: {ticket.description}
@@ -2446,19 +2432,9 @@ class AssignmentAgentIntegration:
                 "complexity_level": 3,
                 "specialized_knowledge": ["specific_area1", "specific_area2"]
             }}
-
-            Focus on skills that match telecommunications field and NOC engineers.
             """
 
-            # Execute Cortex LLM query
-            cortex_query = f"""
-            SELECT SNOWFLAKE.CORTEX.COMPLETE(
-                '{self.cortex_model}',
-                '{prompt.replace("'", "''")}'
-            ) as analysis_result
-            """
-
-            cursor.execute(cortex_query)
+            cursor.execute("SELECT SNOWFLAKE.CORTEX.COMPLETE(%s, %s) as analysis_result", (self.cortex_model, prompt))
             result = cursor.fetchone()
 
             if result and result[0]:
@@ -2623,7 +2599,7 @@ class AssignmentAgentIntegration:
             specialized_knowledge=specialized_knowledge
         )
 
-    def _get_available_technicians(self) -> List[TechnicianData]:
+    def _get_available_technicians(self, tenant_context=None) -> List[TechnicianData]:
         """
         Retrieve available technicians using the modular get_technician_data function
 
@@ -2631,7 +2607,7 @@ class AssignmentAgentIntegration:
             List[TechnicianData]: List of available technicians as TechnicianData objects
         """
         try:
-            technician_dicts = self.get_technician_data()
+            technician_dicts = self.get_technician_data(tenant_context=tenant_context)
             technicians = []
 
             for tech_dict in technician_dicts:
@@ -2891,40 +2867,66 @@ class AssignmentAgentIntegration:
         # Tier 6 (Fallback) is handled separately
 
     def _create_assignment_response(self, ticket: TicketData, candidate: Optional[AssignmentCandidate] = None,
-                                   is_fallback: bool = False) -> Dict:
+                                   is_fallback: bool = False, tenant_context=None) -> Dict:
         """
-        Create the assignment response in the required format
-
-        Args:
-            ticket (TicketData): Validated ticket data
-            candidate (Optional[AssignmentCandidate]): Selected candidate or None for fallback
-            is_fallback (bool): Whether this is a fallback assignment
-
-        Returns:
-            Dict: Assignment response matching required output format
+        Create the assignment response in the required format.
+        If no eligible technician exists in the ticket's organisation, leaves the
+        ticket unassigned and flags an admin notification rather than using
+        cross-org hardcoded fallbacks.
         """
         current_time = datetime.now()
+        org_id = tenant_context.organisation_id if tenant_context is not None else "CTTC"
 
         if is_fallback or candidate is None:
-            # Fallback assignment: pick an active CTTC field technician
-            fallback_name = getattr(self, 'fallback_technician', 'Ray Flores')
-            fallback_email = getattr(self, 'fallback_email', 'ray.flores@cttc.net')
-            fallback_id = getattr(self, 'fallback_technician_id', 'TECH-ENG-01')
+            fallback_name = None
+            fallback_email = None
+            fallback_id = None
 
             try:
-                available_techs = self.get_technician_data()
+                available_techs = self.get_technician_data(tenant_context=tenant_context)
                 if available_techs:
                     sorted_techs = sorted(available_techs, key=lambda x: x.get('current_workload', 0))
                     chosen = sorted_techs[0]
-                    fallback_name = chosen.get('name', fallback_name)
-                    fallback_email = chosen.get('email', fallback_email)
-                    fallback_id = chosen.get('technician_id', fallback_id)
+                    fallback_name = chosen.get('name')
+                    fallback_email = chosen.get('email')
+                    fallback_id = chosen.get('technician_id')
             except Exception as e_fb:
                 logger.warning(f"Error picking dynamic fallback technician: {e_fb}")
+
+            if not fallback_id and org_id == "CTTC":
+                fallback_name = getattr(self, 'fallback_technician', 'Ray Flores')
+                fallback_email = getattr(self, 'fallback_email', 'ray.flores@cttc.net')
+                fallback_id = getattr(self, 'fallback_technician_id', 'TECH-ENG-01')
+
+            if not fallback_id:
+                return {
+                    'assignment_result': {
+                        'ticket_id': ticket.ticket_id,
+                        'organisation_id': org_id,
+                        'assigned_technician': None,
+                        'technician_email': None,
+                        'technician_id': None,
+                        'assignment_date': current_time.strftime('%Y-%m-%d'),
+                        'assignment_time': current_time.strftime('%H:%M:%S'),
+                        'priority': ticket.priority,
+                        'issue_type': ticket.issue_type,
+                        'sub_issue_type': ticket.sub_issue_type,
+                        'ticket_category': ticket.ticket_category,
+                        'user_name': ticket.user_name,
+                        'user_email': ticket.user_email,
+                        'due_date': ticket.due_date,
+                        'status': 'Unassigned',
+                        'assignment_tier': 0,
+                        'skill_match_percentage': 0,
+                        'admin_alert_required': True,
+                        'reasoning': f'No eligible {org_id} technician available — manual admin assignment required'
+                    }
+                }
 
             return {
                 'assignment_result': {
                     'ticket_id': ticket.ticket_id,
+                    'organisation_id': org_id,
                     'assigned_technician': fallback_name,
                     'technician_email': fallback_email,
                     'technician_id': fallback_id,
@@ -2975,18 +2977,16 @@ class AssignmentAgentIntegration:
                 }
             }
 
-    def process_ticket_assignment(self, intake_output: Dict) -> Dict:
+    def process_ticket_assignment(self, intake_output: Dict, tenant_context=None) -> Dict:
         """
         Main method to process ticket assignment from intake/classification output
 
         Args:
             intake_output (Dict): Output from intake and classification process
+            tenant_context: Optional TenantContext scoping technician selection
 
         Returns:
             Dict: Assignment result with technician details
-
-        Raises:
-            AssignmentError: If assignment fails
         """
         try:
             logger.info("Starting ticket assignment process")
@@ -3004,14 +3004,13 @@ class AssignmentAgentIntegration:
             logger.info(f"Required skills: {skill_analysis.required_skills}, "
                        f"Complexity: {skill_analysis.complexity_level}")
 
-            # Step 4: Get available technicians using modular function
+            # Step 4: Get available technicians within caller's organisation
             logger.info("Retrieving available technicians...")
-            technicians = self._get_available_technicians()
+            technicians = self._get_available_technicians(tenant_context=tenant_context)
 
             if not technicians:
-                logger.warning("No available technicians found, proceeding with fallback assignment")
-                assignment_response = self._create_assignment_response(ticket, None, is_fallback=True)
-                logger.info(f"Fallback assignment created for ticket {ticket.ticket_id}")
+                logger.warning("No available technicians found, returning fallback/unassigned state")
+                assignment_response = self._create_assignment_response(ticket, None, is_fallback=True, tenant_context=tenant_context)
                 return assignment_response
 
             # Step 5: Evaluate all candidates with priority tiers
@@ -3019,9 +3018,8 @@ class AssignmentAgentIntegration:
             candidates = self._evaluate_candidates(ticket, skill_analysis, technicians)
 
             if not candidates:
-                logger.warning("No valid candidates found, proceeding with fallback assignment")
-                assignment_response = self._create_assignment_response(ticket, None, is_fallback=True)
-                logger.info(f"Fallback assignment created for ticket {ticket.ticket_id}")
+                logger.warning("No valid candidates found, returning fallback/unassigned state")
+                assignment_response = self._create_assignment_response(ticket, None, is_fallback=True, tenant_context=tenant_context)
                 return assignment_response
 
             # Step 6: Select best candidate using strict priority hierarchy
@@ -3029,9 +3027,8 @@ class AssignmentAgentIntegration:
             best_candidate = self.select_best_candidate(candidates)
 
             if not best_candidate:
-                logger.warning("No suitable candidate selected, proceeding with fallback assignment")
-                assignment_response = self._create_assignment_response(ticket, None, is_fallback=True)
-                logger.info(f"Fallback assignment created for ticket {ticket.ticket_id}")
+                logger.warning("No suitable candidate selected, returning fallback/unassigned state")
+                assignment_response = self._create_assignment_response(ticket, None, is_fallback=True, tenant_context=tenant_context)
                 return assignment_response
 
             # Step 7: Update technician workload (+1) for successful assignment
@@ -3054,6 +3051,23 @@ class AssignmentAgentIntegration:
             error_msg = f"Assignment process failed: {str(e)}"
             logger.error(error_msg)
             raise AssignmentError(error_msg)
+
+    def classify_ticket_domain(self, ticket_data: Dict) -> str:
+        """Classify a ticket into an operational domain via centralized platform_policy."""
+        from src.config.platform_policy import classify_ticket_domain as _classify
+        return _classify(ticket_data)
+
+    def is_technician_eligible_for_domain(self, technician: Dict, domain: str) -> bool:
+        """Check whether a technician profile is authorised for the given operational domain."""
+        from src.config.platform_policy import is_technician_domain_eligible
+        eligible, _ = is_technician_domain_eligible(technician, domain)
+        return eligible
+
+    def _get_fallback_candidate(self, domain: str) -> str:
+        """Return configured CTTC domain fallback queue identifier."""
+        from src.config.platform_policy import DOMAIN_ELIGIBILITY_RULES
+        rule = DOMAIN_ELIGIBILITY_RULES.get(domain, DOMAIN_ELIGIBILITY_RULES["general_support"])
+        return rule["fallback_queue"]
 
     # ========================================
     # PUBLIC INTERFACE FUNCTIONS (as specified in requirements)

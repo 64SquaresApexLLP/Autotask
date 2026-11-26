@@ -85,7 +85,7 @@ class SnowflakeConnection:
         self.sf_password = sf_password
         self.sf_authenticator = sf_authenticator or os.getenv('SF_AUTHENTICATOR', os.getenv('SNOWFLAKE_AUTHENTICATOR', 'keypair'))
         self.sf_passcode = sf_passcode
-        self.sf_private_key_file = sf_private_key_file or resolve_private_key_path()
+        self.sf_private_key_file = resolve_private_key_path(sf_private_key_file)
         self.sf_private_key_pwd = sf_private_key_pwd or os.getenv('SF_PRIVATE_KEY_PWD') or os.getenv('SNOWFLAKE_PRIVATE_KEY_PWD') or None
         self.conn = None
 
@@ -226,29 +226,23 @@ class SnowflakeConnection:
 
     def call_cortex_llm(self, prompt_text: str, model: str = 'llama3.1-70b', expect_json: bool = True):
         """
-        Calls the Snowflake Cortex LLM (CORTEX_COMPLETE) with the given prompt.
-
-        Args:
-            prompt_text (str): The prompt to send to the LLM
-            model (str): The LLM model to use
-            expect_json (bool): Whether to expect and parse JSON response
-
-        Returns:
-            dict/str: The parsed JSON response from the LLM, raw string if expect_json=False, or None if failed
+        Calls the Snowflake Cortex LLM (CORTEX_COMPLETE) with the given prompt
+        using parameterized SQL (never string interpolation on prompt text).
         """
         if not self.conn:
             print("Cannot call LLM: Not connected to Snowflake.")
             return None
 
+        approved_models = {'llama3.1-70b', 'llama3.3-70b', 'mistral-7b', 'snowflake-arctic'}
+        if model not in approved_models:
+            raise ValueError(f"Unapproved Cortex model: {model}")
+
         import re
         import json
 
-        escaped_prompt_text = prompt_text.replace("'", "''")
-        query = f"""
-        SELECT SNOWFLAKE.CORTEX.COMPLETE('{model}', '{escaped_prompt_text}') AS LLM_RESPONSE;
-        """
+        query = "SELECT SNOWFLAKE.CORTEX.COMPLETE(%s, %s) AS LLM_RESPONSE"
         print(f"Calling Snowflake Cortex LLM with model: {model}...")
-        results = self.execute_query(query)
+        results = self.execute_query(query, (model, prompt_text))
 
         if results and len(results) > 0 and 'LLM_RESPONSE' in results[0] and results[0]['LLM_RESPONSE']:
             response_str = results[0]['LLM_RESPONSE']
@@ -305,3 +299,79 @@ class SnowflakeConnection:
         if self.conn:
             self.conn.close()
             print("Snowflake connection closed.")
+
+
+class TenantSnowflakeRouter:
+    """
+    Fail-closed Snowflake connection broker separating per-organisation service identities
+    (SVC_USER_CONTROL, SVC_USER_CTTC, SVC_USER_64SQUARES) and enforcing schema allowlists.
+    """
+
+    _SCHEMA_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+
+    def __init__(self, database: str = "TEST_DB", control_schema: str = "CONTROL"):
+        self.database = database
+        self.control_schema = control_schema
+        self._connections: Dict[str, SnowflakeConnection] = {}
+        self._allowed_schemas: Dict[str, str] = {"CTTC": "CTTC", "ORG_64SQUARES": "ORG_64SQUARES"}
+
+    def register_tenant_connection(self, organisation_id: str, schema_name: str, conn: SnowflakeConnection) -> None:
+        org_clean = organisation_id.strip().upper()
+        schema_clean = schema_name.strip().upper()
+        if not self._SCHEMA_RE.match(schema_clean):
+            raise ValueError(f"Invalid Snowflake schema identifier: {schema_name}")
+        self._allowed_schemas[org_clean] = schema_clean
+        self._connections[org_clean] = conn
+
+    def is_connected(self, organisation_id: str) -> bool:
+        org_clean = str(organisation_id or "").strip().upper()
+        conn = self._connections.get(org_clean)
+        return bool(conn and conn.is_connected())
+
+    def _validate_tenant_binding(self, ctx) -> SnowflakeConnection:
+        org_clean = ctx.organisation_id.strip().upper()
+        schema_clean = ctx.schema.strip().upper()
+        if not self._SCHEMA_RE.match(schema_clean):
+            raise ValueError("Invalid tenant schema")
+        expected = self._allowed_schemas.get(org_clean)
+        if expected and expected != schema_clean:
+            raise PermissionError(f"Schema '{schema_clean}' does not match registered tenant '{org_clean}'")
+        conn = self._connections.get(org_clean)
+        if not conn or not conn.is_connected():
+            raise ConnectionError(f"Snowflake connection unavailable for organisation '{org_clean}'")
+        return conn
+
+    def execute_tenant_query(self, ctx, query: str, params=None) -> List[Dict]:
+        conn = self._validate_tenant_binding(ctx)
+        # Guard against querying another tenant's schema explicitly in SQL
+        disallowed = {s for o, s in self._allowed_schemas.items() if o != ctx.organisation_id.upper()}
+        upper_sql = query.upper()
+        for other_schema in disallowed:
+            if f"{self.database.upper()}.{other_schema}." in upper_sql:
+                raise PermissionError(f"Cross-tenant SQL reference blocked: {other_schema}")
+        return conn.execute_query(query, params)
+
+    def execute_transaction(self, ctx, statements: List[tuple]) -> None:
+        """Execute a sequence of `(sql, params)` atomically inside a Snowflake transaction."""
+        conn = self._validate_tenant_binding(ctx)
+        raw_conn = conn.conn
+        if not raw_conn:
+            raise ConnectionError("Snowflake connection unavailable for transaction")
+        prev_autocommit = getattr(raw_conn, "autocommit", True)
+        try:
+            raw_conn.autocommit(False)
+            with raw_conn.cursor() as cur:
+                for sql, params in statements:
+                    cur.execute(sql, params)
+            raw_conn.commit()
+        except Exception:
+            try:
+                raw_conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            try:
+                raw_conn.autocommit(prev_autocommit)
+            except Exception:
+                pass

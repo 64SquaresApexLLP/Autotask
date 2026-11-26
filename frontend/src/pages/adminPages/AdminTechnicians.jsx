@@ -85,11 +85,11 @@ const AdminTechnicians = () => {
     skill_sets: []
   });
 
-  const loadTechnicians = async (isSilent = false) => {
+  const loadTechnicians = async (isSilent = false, preserveAlerts = false) => {
     try {
       if (!isSilent) setLoading(true);
       else setRefreshing(true);
-      setError('');
+      if (!preserveAlerts) setError('');
 
       const [techsRes, allTicketsRes] = await Promise.all([
         adminService.getTechnicians().catch(() => ({ technicians: [], total: 0 })),
@@ -152,8 +152,14 @@ const AdminTechnicians = () => {
 
     try {
       setLoading(true);
-      await adminService.createTechnician(newTechForm);
-      setSuccessMessage(`Technician ${newTechForm.full_name} added successfully!`);
+      setError('');
+      setSuccessMessage('');
+      const res = await adminService.createTechnician(newTechForm);
+      if (res?.snowflake_persisted === false) {
+        setError(res.message || 'Technician saved in session only — Snowflake DB is disconnected.');
+      } else {
+        setSuccessMessage(res?.message || `Technician ${newTechForm.full_name} added successfully!`);
+      }
       setShowAddModal(false);
       setShowPassword(false);
       setNewTechForm({
@@ -169,7 +175,7 @@ const AdminTechnicians = () => {
         skill_sets: ['Network Routing & EVPN', 'Hardware Diagnostics'],
         max_capacity: 10
       });
-      loadTechnicians(true);
+      loadTechnicians(true, true);
     } catch (err) {
       setError(err.message || 'Failed to add technician.');
     } finally {

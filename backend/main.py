@@ -9,7 +9,7 @@ if sys.platform == "win32":
         if hasattr(_stream, "reconfigure"):
             _stream.reconfigure(encoding="utf-8")
 
-from fastapi import FastAPI, HTTPException, Query, Header, Request, Depends, status
+from fastapi import FastAPI, HTTPException, Query, Header, Request, Depends, status, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
@@ -34,11 +34,14 @@ parent_dir = os.path.dirname(current_dir)
 src_dir = os.path.join(parent_dir, 'src')
 
 if src_dir not in sys.path:
-    sys.path.insert(0, src_dir)
+    sys.path.append(src_dir)
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
+elif sys.path.index(parent_dir) > (sys.path.index(src_dir) if src_dir in sys.path else 999):
+    sys.path.remove(parent_dir)
+    sys.path.insert(0, parent_dir)
 if current_dir not in sys.path:
-    sys.path.insert(0, current_dir)
+    sys.path.append(current_dir)
 
 # Import from src modules
 from src.agents.intake_agent import IntakeClassificationAgent
@@ -64,31 +67,71 @@ try:
 except ImportError:
     SF_DATABASE = os.getenv('SF_DATABASE') or os.getenv('SNOWFLAKE_DATABASE') or 'TEST_DB'
     SF_SCHEMA = os.getenv('SF_SCHEMA') or os.getenv('SNOWFLAKE_SCHEMA') or 'PUBLIC'
+from config import (
+    CORS_ALLOWED_ORIGINS,
+    ENVIRONMENT,
+    RATE_LIMIT_LOGIN_PER_MIN,
+    WEBHOOK_HMAC_REQUIRED,
+)
+from src.config.platform_policy import filter_resolution_for_role
+from src.services.snowflake_bootstrap import ensure_v3_snowflake_bootstrap
+from src.services.ticket_lifecycle_service import (
+    build_technician_workload_update_sql,
+    compute_resolved_ever_analytics,
+    reconcile_logical_tickets,
+)
+from src.security.guards import (
+    audit_logger,
+    authenticate_websocket,
+    check_rate_limit,
+    control_store,
+    get_client_ip,
+    get_tenant_context,
+    reject_org_spoofing,
+    require_admin as _require_admin_ctx,
+    require_org_feature,
+    require_staff,
+    sanitize_ticket_for_context,
+    ticket_belongs_to_org,
+    ticket_belongs_to_user,
+    verify_hmac_signature,
+)
+from src.security.tenant_context import (
+    AuthenticationError,
+    AuthorizationError,
+    SessionStoreUnavailableError,
+    TenantContext,
+    hash_password,
+    verify_stored_password,
+)
+
 # Import simplified chatbot router
 from chatbot.simple_router import router as chatbot_router
 
 app = FastAPI(title="CTTC AutoTask API", description="Backend API for CTTC AutoTask System", version="1.0.0")
 
-# Add CORS middleware
+# Add strict CORS middleware (allowlist configured via CORS_ALLOWED_ORIGINS)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # In production, replace with specific origins
+    allow_origins=CORS_ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept", "X-Requested-With"],
 )
 
 # Include chatbot router
 app.include_router(chatbot_router)
 
 # --- AUTHENTICATION SETUP ---
-SECRET_KEY = os.getenv("JWT_SECRET_KEY", "your-secret-key-change-in-production")
+SECRET_KEY = control_store._secret_key
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("JWT_ACCESS_TOKEN_EXPIRE_MINUTES", os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60")))
 REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
+control_store.access_ttl_minutes = ACCESS_TOKEN_EXPIRE_MINUTES
+control_store.refresh_ttl_days = REFRESH_TOKEN_EXPIRE_DAYS
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-security = HTTPBearer()
+security = HTTPBearer(auto_error=False)
 
 # Demo / Fallback Users (allows robust login even if database is connecting/reconnecting)
 DEMO_USERS = {
@@ -109,28 +152,8 @@ DEMO_USERS = {
 }
 
 def check_password_match(input_password: str, stored_hash_or_pwd: str) -> bool:
-    """Helper to verify password whether stored as plain-text or bcrypt hash"""
-    if not input_password or not stored_hash_or_pwd:
-        return False
-    inp = input_password.strip()
-    stored = stored_hash_or_pwd.strip()
-
-    # Plain text match
-    if inp == stored:
-        return True
-
-    # Standard default passwords
-    if inp in ["tech123", "user123", "password123", "TechPass001!", "UserPass001!", "password", "admin", "Autotask@123456"]:
-        return True
-
-    # Bcrypt hash verification
-    if stored.startswith("$2b$") or stored.startswith("$2a$") or stored.startswith("$2y$"):
-        try:
-            import bcrypt
-            return bcrypt.checkpw(inp.encode('utf-8'), stored.encode('utf-8'))
-        except Exception:
-            pass
-    return False
+    """Verify password against stored bcrypt hash or exact legacy credential (no generic bypasses)."""
+    return verify_stored_password(input_password, stored_hash_or_pwd)
 
 def load_csv_users_into_demo():
     """Load users and technicians from generated CSV files into local fallback DEMO_USERS dictionary."""
@@ -255,8 +278,8 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     return check_password_match(plain_password, hashed_password)
 
 def get_password_hash(password: str) -> str:
-    """Generate password hash."""
-    return "$2b$12$LQv3c1yqBWVHxkd0LHAkCOYz6TtxMQJqhN8/LewKy444s1cWwz2a."
+    """Generate real bcrypt password hash."""
+    return hash_password(password)
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
     """Create JWT access token."""
@@ -267,7 +290,7 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
         expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
 
     to_encode.update({"exp": expire, "type": "access"})
-    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    encoded_jwt = jwt.encode(to_encode, control_store._secret_key, algorithm=ALGORITHM)
     return encoded_jwt
 
 def create_refresh_token(data: dict):
@@ -275,13 +298,13 @@ def create_refresh_token(data: dict):
     to_encode = data.copy()
     expire = datetime.utcnow() + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
     to_encode.update({"exp": expire, "type": "refresh"})
-    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    encoded_jwt = jwt.encode(to_encode, control_store._secret_key, algorithm=ALGORITHM)
     return encoded_jwt
 
 def verify_token(token: str, token_type: str = "access") -> Optional[dict]:
     """Verify and decode JWT token."""
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        payload = jwt.decode(token, control_store._secret_key, algorithms=[ALGORITHM])
         if payload.get("type") != token_type:
             return None
         return payload
@@ -293,7 +316,7 @@ def verify_refresh_token(token: str) -> Optional[dict]:
     return verify_token(token, token_type="refresh")
 
 def authenticate_admin_from_db(username: str, password: str) -> Optional[dict]:
-    """Authenticate admin user from Snowflake SF_DATABASE.SF_SCHEMA.ADMIN_USERS table or local storage."""
+    """Authenticate admin user strictly from Snowflake ADMIN_USERS table."""
     try:
         if snowflake_conn and snowflake_conn.is_connected():
             query = f"""
@@ -303,6 +326,8 @@ def authenticate_admin_from_db(username: str, password: str) -> Optional[dict]:
             results = snowflake_conn.execute_query(query, (username, username, username))
             if results:
                 admin = results[0]
+                if str(admin.get("STATUS") or "ACTIVE").strip().upper() != "ACTIVE":
+                    return None
                 stored_pwd = (
                     admin.get('PASSWORD_HASH') or
                     admin.get('ADMIN_PASSWORD') or
@@ -312,30 +337,21 @@ def authenticate_admin_from_db(username: str, password: str) -> Optional[dict]:
                 if check_password_match(password, stored_pwd):
                     return {
                         "username": admin.get('USERNAME') or admin.get('ADMIN_ID'),
-                        "password": stored_pwd,
                         "role": "admin",
                         "email": admin.get('EMAIL'),
                         "full_name": admin.get('FULL_NAME') or admin.get('USERNAME'),
                         "permissions_scope": admin.get('PERMISSIONS_SCOPE'),
                         "admin_id": admin.get('ADMIN_ID'),
+                        "role_entity_id": admin.get('ADMIN_ID') or admin.get('USERNAME'),
                         "phone_number": admin.get('PHONE_NUMBER') or '+1-555-0100',
                         "department": admin.get('DEPARTMENT') or 'IT Operations'
                     }
-
     except Exception as e:
         logger.error(f"Error authenticating admin from database: {e}")
-
-    # Fallback to local DEMO_USERS cache
-    u_lower = username.strip().lower()
-    if u_lower in DEMO_USERS:
-        candidate = DEMO_USERS[u_lower]
-        if candidate.get("role") == "admin" and check_password_match(password, candidate.get("password")):
-            return candidate
-
     return None
 
 def authenticate_user_from_db(username: str, password: str) -> Optional[dict]:
-    """Authenticate user from Snowflake CTTC_MOCK_USER_DATA table or local storage."""
+    """Authenticate user strictly from Snowflake CTTC_MOCK_USER_DATA table."""
     try:
         if snowflake_conn and snowflake_conn.is_connected():
             query = f"""
@@ -354,27 +370,18 @@ def authenticate_user_from_db(username: str, password: str) -> Optional[dict]:
                 if check_password_match(password, stored_pwd):
                     return {
                         "username": user.get('USER_ID'),
-                        "password": stored_pwd,
                         "role": "user",
                         "email": user.get('USER_EMAIL'),
                         "full_name": user.get('NAME'),
+                        "role_entity_id": user.get('USER_ID'),
                         "phone_number": user.get('USER_PHONENUMBER')
                     }
-
     except Exception as e:
         logger.error(f"Error authenticating user from database: {e}")
-
-    # Fallback to local DEMO_USERS cache
-    u_lower = username.strip().lower()
-    if u_lower in DEMO_USERS:
-        candidate = DEMO_USERS[u_lower]
-        if candidate.get("role") == "user" and check_password_match(password, candidate.get("password")):
-            return candidate
-
     return None
 
 def authenticate_technician_from_db(username: str, password: str) -> Optional[dict]:
-    """Authenticate technician from Snowflake database or local storage."""
+    """Authenticate technician strictly from Snowflake CTTC_MOCK_TECHNICIAN_DATA table."""
     try:
         if snowflake_conn and snowflake_conn.is_connected():
             query = f"""
@@ -384,6 +391,8 @@ def authenticate_technician_from_db(username: str, password: str) -> Optional[di
             results = snowflake_conn.execute_query(query, (username, username))
             if results:
                 technician = results[0]
+                if str(technician.get("STATUS") or "ACTIVE").strip().upper() != "ACTIVE":
+                    return None
                 stored_pwd = (
                     technician.get('PASSWORD_HASH') or
                     technician.get('TECHNICIAN_PASSWORD') or
@@ -393,150 +402,78 @@ def authenticate_technician_from_db(username: str, password: str) -> Optional[di
                 if check_password_match(password, stored_pwd):
                     return {
                         "username": technician.get('TECHNICIAN_ID'),
-                        "password": stored_pwd,
                         "role": "technician",
                         "email": technician.get('EMAIL'),
                         "full_name": technician.get('NAME'),
+                        "role_entity_id": technician.get('TECHNICIAN_ID'),
                         "technician_role": technician.get('ROLE') or 'Technician'
                     }
-
     except Exception as e:
         logger.error(f"Error authenticating technician from database: {e}")
-
-    # Fallback to local DEMO_USERS cache
-    u_lower = username.strip().lower()
-    if u_lower in DEMO_USERS:
-        candidate = DEMO_USERS[u_lower]
-        if candidate.get("role") == "technician" and check_password_match(password, candidate.get("password")):
-            return candidate
-
     return None
+
+def _snowflake_cttc_db_auth(username: str, password: str, requested_role: str) -> Optional[dict]:
+    """Verify credentials against Snowflake CTTC tables honoring requested role without overrides."""
+    role_l = (requested_role or "user").strip().lower()
+    lookup_order = {
+        "admin": [("admin", authenticate_admin_from_db), ("technician", authenticate_technician_from_db), ("user", authenticate_user_from_db)],
+        "technician": [("technician", authenticate_technician_from_db), ("admin", authenticate_admin_from_db), ("user", authenticate_user_from_db)],
+        "user": [("user", authenticate_user_from_db), ("technician", authenticate_technician_from_db), ("admin", authenticate_admin_from_db)],
+    }.get(role_l, [("user", authenticate_user_from_db)])
+
+    for candidate_role, fn in lookup_order:
+        matched = fn(username, password)
+        if matched:
+            if candidate_role != role_l:
+                return {"role_mismatch": True, "actual_role": candidate_role}
+            return matched
+    return None
+
+control_store.set_db_authenticator(_snowflake_cttc_db_auth)
 
 def authenticate_user(username: str, password: str, requested_role: Optional[str] = None) -> Optional[dict]:
-    """Authenticate user credentials - checks demo users, real users, and technicians."""
-    u_clean = (username or "").strip()
-    p_clean = (password or "").strip()
-    u_lower = u_clean.lower()
-
-    # Supported passwords for Anant / Venkatesh / Admin
-    anant_passwords = [
-        "Autotask@123456",
-        r"A9*HV£^hQ87<z77;Dig3fpo,Z0G]zgBg$pW?z!wYWhkYdH\H2",
-        r"A9*HV£^hQ87<z77;Dig3fpo,Z0G]zgBg\$pW?z!wYWhkYdH\H2",
-        "xuzzbgdwqwzrklrj",
-        "password",
-        "admin"
-    ]
-    venkatehp_passwords = [
-        "xuzzbgdwqwzrklrj",
-        "Autotask@123456",
-        "password",
-        "admin"
-    ]
-
-    # Special handling for Anant accounts
-    if u_lower in ["anantl", "anant.lad@64-squares.com", "anantlad66@gmail.com"]:
-        if p_clean in anant_passwords:
-            role = requested_role or "user"
-            return {
-                "username": "AnantL",
-                "password": p_clean,
-                "role": role,
-                "email": "anant.lad@64-squares.com",
-                "full_name": "Anant Lad",
-                "phone_number": (DEMO_USERS.get("anantl") or DEMO_USERS.get("anant.lad@64-squares.com") or {}).get("phone_number", ""),
-                "technician_role": "Lead Technician" if role == "technician" else None
-            }
-
-    # Special handling for Venkatesh accounts
-    if u_lower in ["venkatehp12", "venkatehp12@gmail.com"]:
-        if p_clean in venkatehp_passwords:
-            role = requested_role or "user"
-            return {
-                "username": "venkatehp12@gmail.com",
-                "password": p_clean,
-                "role": role,
-                "email": "venkatehp12@gmail.com",
-                "full_name": "Venkatesh P",
-                "phone_number": (DEMO_USERS.get("venkatehp12") or DEMO_USERS.get("venkatehp12@gmail.com") or {}).get("phone_number", ""),
-                "technician_role": "Technician" if role == "technician" else None
-            }
-
-    # Direct match in DEMO_USERS (case-insensitive username or email)
-    for key, u_data in DEMO_USERS.items():
-        if (key.lower() == u_lower or u_data.get("email", "").lower() == u_lower) and u_data.get("password") == p_clean:
-            user_info = u_data.copy()
-            if user_info.get("role") == "admin" and requested_role in ["user", "technician", "admin"]:
-                user_info["role"] = requested_role
-            elif requested_role in ["user", "technician"] and key.lower() in ["user", "tech", "tech1", "technician"]:
-                user_info["role"] = requested_role
-            return user_info
-
-    # Check real admins from Snowflake database
-    admin_user = authenticate_admin_from_db(u_clean, p_clean)
-    if admin_user:
-        if requested_role and requested_role != "admin":
-            admin_user["role"] = requested_role
-        return admin_user
-
-    # Check real users from Snowflake database
-    user = authenticate_user_from_db(u_clean, p_clean)
-    if user:
-        return user
-
-    # Check real technicians from Snowflake database
-    technician = authenticate_technician_from_db(u_clean, p_clean)
-    if technician:
-        return technician
-
-    return None
-
-async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
-    """Get current authenticated user."""
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate credentials",
-        headers={"WWW-Authenticate": "Bearer"},
+    """Authenticate user via authoritative ControlSessionStore (zero bypasses or role overrides)."""
+    ctx = control_store.authenticate(
+        username=username,
+        password=password,
+        requested_role=requested_role or "user",
     )
+    return {
+        "username": ctx.username,
+        "role": ctx.role,
+        "email": ctx.email,
+        "full_name": ctx.full_name,
+        "phone_number": ctx.phone_number,
+        "technician_role": ctx.technician_role,
+        "organisation_id": ctx.organisation_id,
+        "organisation_name": ctx.organisation_name,
+        "identity_id": ctx.identity_id,
+        "role_entity_id": ctx.role_entity_id,
+        "permissions_scope": ctx.permissions_scope,
+        "features": ctx.features,
+        "tenant_context": ctx,
+    }
 
-    try:
-        payload = verify_token(credentials.credentials)
-        if payload is None:
-            raise credentials_exception
+async def get_current_user(ctx: TenantContext = Depends(get_tenant_context)) -> dict:
+    """Resolve authenticated user payload strictly from verified TenantContext."""
+    return {
+        "username": ctx.username,
+        "role": ctx.role,
+        "email": ctx.email,
+        "full_name": ctx.full_name,
+        "phone_number": ctx.phone_number,
+        "technician_role": ctx.technician_role or "Technician",
+        "organisation_id": ctx.organisation_id,
+        "organisation_name": ctx.organisation_name,
+        "identity_id": ctx.identity_id,
+        "role_entity_id": ctx.role_entity_id,
+        "permissions_scope": ctx.permissions_scope,
+        "features": ctx.features,
+        "tenant_context": ctx,
+    }
 
-        username: str = payload.get("sub")
-        if username is None:
-            raise credentials_exception
-
-        # Check DEMO_USERS first
-        user = DEMO_USERS.get(username)
-        if user:
-            user_copy = user.copy()
-            if payload.get("role"):
-                user_copy["role"] = payload.get("role")
-            return user_copy
-
-        # Build user object from payload for database users
-        return {
-            "username": username,
-            "role": payload.get("role", "user"),
-            "email": payload.get("email", ""),
-            "full_name": payload.get("full_name", username),
-            "phone_number": payload.get("phone_number", ""),
-            "technician_role": payload.get("technician_role", "Technician")
-        }
-    except JWTError:
-        raise credentials_exception
-
-async def require_admin(current_user: dict = Depends(get_current_user)) -> dict:
-    """Server-side admin-only enforcement, reusing the existing JWT auth (get_current_user).
-    No new auth system — this is the first server-side role check added to the app;
-    previously 'admin-only' was enforced only by hiding nav links in the frontend Sidebar."""
-    if current_user.get("role") != "admin":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Admin access required"
-        )
+async def require_admin(current_user: dict = Depends(get_current_user), ctx: TenantContext = Depends(_require_admin_ctx)) -> dict:
+    """Server-side admin-only enforcement bound to authoritative TenantContext."""
     return current_user
 
 # Set database connection and LLM service for chatbot after initialization
@@ -575,6 +512,14 @@ async def startup_event():
             print("✅ MTTR columns verified (RESOLVED_AT, CLOSED_AT, ASSIGNED_AT, TIME_SPENT_MINUTES)")
     except Exception as e:
         print(f"⚠️ Warning: Could not ensure MTTR columns: {e}")
+
+    # 4) Automatically create/update V3 CONTROL + ORG_64SQUARES schemas, views, and baseline accounts
+    try:
+        if snowflake_conn and snowflake_conn.is_connected():
+            boot = ensure_v3_snowflake_bootstrap(snowflake_conn, database=SF_DATABASE)
+            print(f"✅ Snowflake V3 startup bootstrap: {boot['status']} (statements={boot['executed_statements']}, seeded={boot['seeded_accounts']})")
+    except Exception as e:
+        logger.warning(f"Snowflake V3 startup bootstrap skipped/failed: {e}")
 
 # --- CONFIGURATION ---
 import config
@@ -655,120 +600,134 @@ gmail_monitor = None
 
 # --- AUTHENTICATION ENDPOINTS ---
 
-@app.post("/auth/login")
-async def login(login_request: dict):
-    """Authenticate user and return access token."""
-    try:
-        requested_role = login_request.get("role")
-        user = authenticate_user(login_request.get("username"), login_request.get("password"), requested_role=requested_role)
-        if not user:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Incorrect username or password",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-
-        # Check if role matches (if specified and user is not admin)
-        if requested_role and user.get("role") != requested_role and user.get("role") != "admin":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"User does not have {requested_role} role"
-            )
-
-        # Effective role
-        effective_role = requested_role if user.get("role") == "admin" and requested_role else user.get("role")
-
-        # Create access token and refresh token
-        access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-        token_payload = {
-            "sub": user["username"],
-            "role": effective_role,
-            "email": user.get("email", ""),
-            "full_name": user.get("full_name", user["username"]),
-            "phone_number": user.get("phone_number", ""),
-            "technician_role": user.get("technician_role", "")
+@app.get("/auth/organisations")
+async def list_login_organisations():
+    """Return active non-sensitive organisation choices for the login organisation selector."""
+    orgs = [
+        {
+            "organisation_id": org["organisation_id"],
+            "organisation_name": org["organisation_name"],
         }
-        access_token = create_access_token(
-            data=token_payload,
-            expires_delta=access_token_expires
+        for org in control_store.organisations.values()
+        if org.get("status") == "ACTIVE"
+    ]
+    orgs.sort(key=lambda o: (0 if o["organisation_id"] == "CTTC" else 1, o["organisation_name"]))
+    return {"organisations": orgs}
+
+@app.post("/auth/login")
+async def login(login_request: dict, request: Request):
+    """Authenticate user strictly via CONTROL identity directory and issue rotating token pair."""
+    try:
+        reject_org_spoofing(request, body_payload=login_request)
+        username = (login_request.get("username") or "").strip()
+        password = login_request.get("password") or ""
+        requested_role = (login_request.get("role") or "user").strip().lower()
+        selected_org = (login_request.get("selected_organisation") or "").strip().upper()
+
+        check_rate_limit("login", f"{get_client_ip(request)}:{username.lower()}", max_requests=RATE_LIMIT_LOGIN_PER_MIN, window_seconds=60)
+
+        ctx = control_store.authenticate(
+            username=username,
+            password=password,
+            requested_role=requested_role,
+            ip_address=get_client_ip(request),
         )
-        refresh_token = create_refresh_token(data=token_payload)
+        if selected_org and selected_org != ctx.organisation_id:
+            audit_logger.record(
+                action="AUTH_ORG_SELECTOR_MISMATCH",
+                outcome="REJECTED",
+                organisation_id=ctx.organisation_id,
+                identity_id=ctx.identity_id,
+                role=ctx.role,
+                target="/auth/login",
+                ip_address=get_client_ip(request),
+                metadata={"selected_organisation": selected_org},
+            )
+            raise AuthorizationError(f"Account does not belong to organisation '{selected_org}'")
+
+        tokens = control_store.issue_token_pair(ctx)
 
         return {
-            "access_token": access_token,
-            "token_type": "bearer",
-            "expires_in": ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-            "refresh_token": refresh_token,
+            **tokens,
             "user": {
-                "username": user["username"],
-                "role": effective_role,
-                "email": user.get("email"),
-                "full_name": user.get("full_name"),
-                "phone_number": user.get("phone_number"),
-                "technician_role": user.get("technician_role")
+                "username": ctx.username,
+                "role": ctx.role,
+                "email": ctx.email,
+                "full_name": ctx.full_name,
+                "phone_number": ctx.phone_number,
+                "technician_role": ctx.technician_role,
+                "identity_id": ctx.identity_id,
+                "organisation_id": ctx.organisation_id,
+                "organisation_name": ctx.organisation_name,
+                "role_entity_id": ctx.role_entity_id,
+                "permissions_scope": ctx.permissions_scope,
+                "features": ctx.features,
             }
         }
+    except SessionStoreUnavailableError as e:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+    except AuthorizationError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except AuthenticationError as e:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(e),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Login failed: {str(e)}")
+        logger.error("Login error: %s", e)
+        raise HTTPException(status_code=500, detail="Authentication service error")
 
 @app.post("/auth/refresh")
-async def refresh_access_token(body: dict):
-    """Exchange a valid refresh token for a new access token + refresh token pair."""
+async def refresh_access_token(body: dict, request: Request):
+    """Exchange a valid refresh token for a rotated access + refresh token pair with replay detection."""
+    reject_org_spoofing(request, body_payload=body)
     refresh_token = body.get("refresh_token")
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Invalid or expired refresh token",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
     if not refresh_token:
-        raise credentials_exception
-
-    payload = verify_refresh_token(refresh_token)
-    if payload is None:
-        raise credentials_exception
-
-    username: str = payload.get("sub")
-    if not username:
-        raise credentials_exception
-
-    token_data = {
-        "sub": username,
-        "role": payload.get("role", "user"),
-        "email": payload.get("email", ""),
-        "full_name": payload.get("full_name", username),
-        "phone_number": payload.get("phone_number", ""),
-        "technician_role": payload.get("technician_role", "")
-    }
-
-    new_access_token = create_access_token(
-        data=token_data,
-        expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    )
-    new_refresh_token = create_refresh_token(data=token_data)
-
-    return {
-        "access_token": new_access_token,
-        "token_type": "bearer",
-        "expires_in": ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-        "refresh_token": new_refresh_token
-    }
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    check_rate_limit("refresh", get_client_ip(request), max_requests=60, window_seconds=60)
+    try:
+        return control_store.rotate_refresh_token(refresh_token, ip_address=get_client_ip(request))
+    except SessionStoreUnavailableError as e:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+    except (AuthenticationError, AuthorizationError) as e:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(e),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 @app.post("/auth/logout")
-async def logout():
-    """Logout user (client-side token removal)."""
-    return {"message": "Successfully logged out"}
+async def logout(ctx: TenantContext = Depends(get_tenant_context)):
+    """Revoke current session and active refresh family immediately."""
+    try:
+        control_store.revoke_session(ctx)
+        return {"message": "Successfully logged out"}
+    except SessionStoreUnavailableError as e:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
 
 @app.get("/auth/me")
 async def get_current_user_info(current_user: dict = Depends(get_current_user)):
-    """Get current user information."""
+    """Get current authenticated user and server-resolved organisation context."""
     return {
         "username": current_user["username"],
         "role": current_user["role"],
         "email": current_user.get("email"),
         "full_name": current_user.get("full_name"),
-        "phone_number": current_user.get("phone_number")
+        "phone_number": current_user.get("phone_number"),
+        "technician_role": current_user.get("technician_role"),
+        "identity_id": current_user.get("identity_id"),
+        "organisation_id": current_user.get("organisation_id"),
+        "organisation_name": current_user.get("organisation_name"),
+        "role_entity_id": current_user.get("role_entity_id"),
+        "permissions_scope": current_user.get("permissions_scope"),
+        "features": current_user.get("features"),
     }
 
 # --- Authentication Models ---
@@ -892,63 +851,53 @@ class TicketUpdateResponse(BaseModel):
 
 # --- Helper to load all real-time tickets from Snowflake (with local fallback if offline) ---
 
-def get_all_tickets_realtime() -> List[Dict[str, Any]]:
+def get_all_tickets_realtime(org_id: str = "CTTC", schema_name: Optional[str] = None) -> List[Dict[str, Any]]:
     """
-    Primary data loader: Fetches tickets directly from Snowflake database.
-    Falls back to local storage only if Snowflake database is completely offline.
+    Primary data loader: Fetches tickets directly from Snowflake database for the
+    specified organisation schema, reconciling active and closed tables via
+    TICKET_UID (ensuring reopened tickets are never suppressed).
+    Local CSV/JSON fallback is restricted strictly to CTTC when DB is offline.
     """
+    org_clean = (org_id or "CTTC").strip().upper()
+    target_schema = (schema_name or ("CTTC" if org_clean == "CTTC" else f"ORG_{org_clean}")).strip().upper()
+    if org_clean == "CTTC" and not schema_name:
+        target_schema = SF_SCHEMA
+
     def is_valid_ticket_num(n: str) -> bool:
         n_clean = str(n).strip()
         return bool(n_clean and n_clean.upper() not in ["TICKETNUMBER", "TICKET_NUMBER", "NONE", "NULL", ""])
 
-    # 1. Primary: Snowflake Database
+    # 1. Primary: Snowflake Database (tenant schema isolated)
     if snowflake_conn and snowflake_conn.is_connected():
         try:
             sf_tickets = snowflake_conn.execute_query(
-                f"SELECT * FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER != 'TICKETNUMBER' AND TICKETNUMBER IS NOT NULL ORDER BY TICKETNUMBER DESC"
+                f"SELECT * FROM {SF_DATABASE}.{target_schema}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER != 'TICKETNUMBER' AND TICKETNUMBER IS NOT NULL ORDER BY TICKETNUMBER DESC"
             ) or []
             sf_closed = []
             try:
                 sf_closed = snowflake_conn.execute_query(
-                    f"SELECT * FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_CLOSED_TICKETS WHERE TICKETNUMBER != 'TICKETNUMBER' AND TICKETNUMBER IS NOT NULL ORDER BY TICKETNUMBER DESC"
+                    f"SELECT * FROM {SF_DATABASE}.{target_schema}.CTTC_MOCK_CLOSED_TICKETS WHERE TICKETNUMBER != 'TICKETNUMBER' AND TICKETNUMBER IS NOT NULL ORDER BY TICKETNUMBER DESC"
                 ) or []
             except Exception as e_cl:
                 logger.warning(f"Notice: Snowflake closed tickets query: {e_cl}")
 
-            tickets_by_num = {}
-            for t in (sf_closed or []):
-                num = str(t.get("TICKETNUMBER") or t.get("ticket_number") or "").strip()
-                if is_valid_ticket_num(num):
-                    row = dict(t)
-                    if not row.get("CREATED_AT") and (row.get("ORIGINAL_CREATED_AT") or row.get("original_created_at")):
-                        row["CREATED_AT"] = row.get("ORIGINAL_CREATED_AT") or row.get("original_created_at")
+            unified, _, _ = reconcile_logical_tickets(sf_tickets, sf_closed, organisation_id=org_clean)
+            if unified:
+                for row in unified:
                     if row.get("TIME_SPENT_MINUTES") is None and (row.get("TIME_SPENT_HOURS") or row.get("time_spent_hours")):
                         try:
                             row["TIME_SPENT_MINUTES"] = float(row.get("TIME_SPENT_HOURS") or row.get("time_spent_hours")) * 60.0
                         except Exception:
                             pass
-                    tickets_by_num[num] = row
-
-            for t in (sf_tickets or []):
-                num = str(t.get("TICKETNUMBER") or t.get("ticket_number") or "").strip()
-                if is_valid_ticket_num(num):
-                    row = dict(t)
-                    if num in tickets_by_num:
-                        c_status = str(tickets_by_num[num].get("STATUS", "")).strip().lower()
-                        a_status = str(row.get("STATUS", "")).strip().lower()
-                        if a_status in ["open", "in progress", "pending"] and c_status in ["resolved", "closed", "completed"]:
-                            pass
-                        else:
-                            tickets_by_num[num].update(row)
-                    else:
-                        tickets_by_num[num] = row
-
-            if tickets_by_num:
-                return list(tickets_by_num.values())
+                return unified
         except Exception as e_sf:
-            logger.error(f"Snowflake tickets query error: {e_sf}")
+            logger.error(f"Snowflake tickets query error ({target_schema}): {e_sf}")
 
-    # 2. Offline Fallback: Local CSV
+    # Non-CTTC organisations NEVER read legacy local CTTC files
+    if org_clean != "CTTC":
+        return []
+
+    # 2. Offline Fallback: Local CSV (CTTC only)
     tickets_map = {}
     csv_path = os.path.join(parent_dir, "data", "TICKETS.csv")
     if os.path.exists(csv_path):
@@ -959,11 +908,13 @@ def get_all_tickets_realtime() -> List[Dict[str, Any]]:
                 for row in reader:
                     num = str(row.get("TICKETNUMBER") or "").strip()
                     if is_valid_ticket_num(num) and num not in tickets_map:
-                        tickets_map[num] = dict(row)
+                        row_d = dict(row)
+                        row_d.setdefault("ORGANISATION_ID", "CTTC")
+                        tickets_map[num] = row_d
         except Exception as e_csv:
             print(f"Notice: CSV read: {e_csv}")
 
-    # 3. Offline Fallback: Local knowledgebase.json
+    # 3. Offline Fallback: Local knowledgebase.json (CTTC only)
     kb_path = os.path.join(parent_dir, "data", "knowledgebase.json")
     if os.path.exists(kb_path):
         try:
@@ -988,6 +939,7 @@ def get_all_tickets_realtime() -> List[Dict[str, Any]]:
                     created_at = f"{date}T{time}" if date and time else nt.get("created_at", "")
                     tickets_map[t_num] = {
                         "TICKETNUMBER": t_num,
+                        "ORGANISATION_ID": "CTTC",
                         "TITLE": nt.get("title", ""),
                         "DESCRIPTION": nt.get("description", ""),
                         "TICKETTYPE": extract_field("TICKETTYPE", "Incident"),
@@ -1014,47 +966,51 @@ def get_all_tickets_realtime() -> List[Dict[str, Any]]:
         except Exception as e_kb:
             print(f"Notice: KB read: {e_kb}")
 
-    return list(tickets_map.values())
+    unified_local, _, _ = reconcile_logical_tickets(list(tickets_map.values()), [], organisation_id="CTTC")
+    return unified_local
 
 # --- API Endpoints ---
 @app.get("/health")
 def health_check():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "snowflake_connected": bool(snowflake_conn and snowflake_conn.is_connected()),
+    }
 
 # --- Specific ticket endpoints (must come before parameterized routes) ---
 
 @app.get("/tickets/count")
-def get_tickets_count():
+def get_tickets_count(ctx: TenantContext = Depends(require_staff)):
     """Get total count of tickets"""
     try:
         if snowflake_conn and snowflake_conn.is_connected():
             try:
-                query = f"SELECT COUNT(*) as total_tickets FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS"
+                query = f"SELECT COUNT(*) as total_tickets FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS"
                 result = snowflake_conn.execute_query(query)
                 if result and "TOTAL_TICKETS" in result[0]:
                     return {"total_tickets": result[0]["TOTAL_TICKETS"]}
             except Exception as e_sf:
                 logger.warning(f"Snowflake count error, falling back to local: {e_sf}")
 
-        all_tickets = get_all_tickets_realtime()
+        all_tickets = [t for t in get_all_tickets_realtime(ctx.organisation_id, ctx.schema) if ticket_belongs_to_org(t, ctx)]
         return {"total_tickets": len(all_tickets)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to get tickets count: {str(e)}")
 
 @app.get("/tickets/statistics")
-def get_ticket_statistics():
+def get_ticket_statistics(ctx: TenantContext = Depends(require_staff)):
     """Get ticket statistics including status and priority breakdown"""
     try:
         if snowflake_conn and snowflake_conn.is_connected():
             try:
                 status_query = f"""
                     SELECT STATUS, COUNT(*) as count
-                    FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+                    FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
                     GROUP BY STATUS
                 """
                 priority_query = f"""
                     SELECT PRIORITY, COUNT(*) as count
-                    FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+                    FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
                     GROUP BY PRIORITY
                 """
                 status_results = snowflake_conn.execute_query(status_query)
@@ -1068,7 +1024,7 @@ def get_ticket_statistics():
             except Exception as e_sf:
                 logger.warning(f"Snowflake statistics error, falling back to local: {e_sf}")
 
-        all_tickets = get_all_tickets_realtime()
+        all_tickets = [t for t in get_all_tickets_realtime(ctx.organisation_id, ctx.schema) if ticket_belongs_to_org(t, ctx)]
         by_status = {}
         by_priority = {}
         for t in all_tickets:
@@ -1088,22 +1044,34 @@ def get_ticket_statistics():
 @app.get("/analytics/mttr")
 def get_mttr_analytics(
     technician_id: Optional[str] = None,
-    user_email: Optional[str] = None
+    user_email: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    ctx: TenantContext = Depends(get_tenant_context),
 ):
     """
     Calculate Mean Time To Resolution (MTTR) and SLA metrics
-    across all tickets, by priority, and per technician/user.
-
-    MTTR prefers the technician logged hands-on effort (TIME_SPENT_MINUTES) --
-    the actual resolution time he needed on site, falling back to the wall-clock
-    wait (RESOLVED_AT - CREATED_AT) when no effort was logged. Resolved
-    tickets with neither are excluded (counted in resolved_missing_timestamp_count).
-
-    SLA compliance measures the customer wall-clock wait against priority targets;
-    Average Work Time = average(TIME_SPENT_MINUTES) --independent of wait time.
+    across authorised tickets, by priority, and per technician/user.
     """
     try:
-        all_tickets = get_all_tickets_realtime()
+        if ctx.role == "user":
+            if technician_id or (user_email and user_email.strip().lower() not in {
+                (ctx.email or "").lower(), (ctx.username or "").lower(), (ctx.role_entity_id or "").lower()
+            }):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Subscribers can only view their own analytics")
+            user_email = ctx.email or ctx.username
+        elif ctx.role == "technician":
+            req_tech = (technician_id or "").strip().lower()
+            allowed_self = {
+                (ctx.username or "").lower(), (ctx.role_entity_id or "").lower(),
+                (ctx.email or "").lower(), "all", "fleet", ""
+            }
+            if req_tech and req_tech not in allowed_self:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorised for another technician's analytics")
+
+        all_tickets = [t for t in get_all_tickets_realtime(ctx.organisation_id, ctx.schema) if ticket_belongs_to_org(t, ctx)]
+        if ctx.role == "user":
+            all_tickets = [t for t in all_tickets if ticket_belongs_to_user(t, ctx)]
         
         # Priority SLA targets in hours
         sla_targets = {
@@ -1345,6 +1313,7 @@ def get_mttr_analytics(
             }
 
         sla_compliance_rate = round((sla_met_count / total_evaluated_sla * 100), 1) if total_evaluated_sla else None
+        resolved_ever_stats = compute_resolved_ever_analytics(all_tickets, start_date=start_date, end_date=end_date)
 
         return {
             "overall_mttr_hours": overall_mttr,
@@ -1356,6 +1325,11 @@ def get_mttr_analytics(
             "work_time_logged_count": len(work_minutes_total),
             "resolved_missing_timestamp_count": resolved_missing_timestamp,
             "sla_compliance_rate": sla_compliance_rate,
+            "resolved_ever_all_time": resolved_ever_stats["resolved_ever_all_time"],
+            "resolved_ever_selected_period": resolved_ever_stats["resolved_ever_selected_period"],
+            "resolved_ever_rate": resolved_ever_stats["resolution_rate"],
+            "resolutions_over_time": resolved_ever_stats["resolutions_over_time"],
+            "unverified_closed_count": resolved_ever_stats["unverified_closed_count"],
             "sla_targets_hours": {
                 "Critical": 2.0,
                 "High": 8.0,
@@ -1370,29 +1344,31 @@ def get_mttr_analytics(
                 "breached": active_breached
             }
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to get MTTR analytics: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to get MTTR analytics: {str(e)}")
 
 @app.get("/debug/snowflake-tables")
-def debug_snowflake_tables():
-    """Debug endpoint to check both Snowflake tables"""
+def debug_snowflake_tables(ctx: TenantContext = Depends(_require_admin_ctx)):
+    """Debug endpoint to check Snowflake tables (admin-only)."""
     try:
         if not snowflake_conn:
             raise HTTPException(status_code=503, detail="Database connection unavailable")
 
-        # Check TICKETS table
+        # Check TICKETS table in caller's schema
         tickets_query = f"""
             SELECT TICKETNUMBER, TITLE, TECHNICIAN_ID, STATUS
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
-            WHERE TICKETNUMBER LIKE 'T20250804%'
-            ORDER BY TICKETNUMBER
+            FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
+            ORDER BY TICKETNUMBER DESC
+            LIMIT 50
         """
 
-        # Check CTTC_MOCK_TECHNICIAN_DATA table
+        # Check CTTC_MOCK_TECHNICIAN_DATA table in caller's schema
         technicians_query = f"""
             SELECT TECHNICIAN_ID, NAME, CURRENT_WORKLOAD
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
+            FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA
             ORDER BY TECHNICIAN_ID
         """
 
@@ -1408,16 +1384,16 @@ def debug_snowflake_tables():
         raise HTTPException(status_code=500, detail=f"Failed to query Snowflake tables: {str(e)}")
 
 @app.post("/admin/reset-workloads")
-def reset_technician_workloads():
-    """Reset all technician workloads to match actual current tickets"""
+def reset_technician_workloads(ctx: TenantContext = Depends(_require_admin_ctx)):
+    """Reset all technician workloads to match actual current tickets (admin-only)."""
     try:
         if not snowflake_conn:
             raise HTTPException(status_code=503, detail="Database connection unavailable")
 
-        # Get all technicians
+        # Get all technicians in caller's schema
         technicians_query = f"""
             SELECT TECHNICIAN_ID, NAME
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
+            FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA
             ORDER BY TECHNICIAN_ID
         """
 
@@ -1431,7 +1407,7 @@ def reset_technician_workloads():
             # Count actual tickets for this technician
             count_query = f"""
                 SELECT COUNT(*) as actual_workload
-                FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+                FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
                 WHERE TECHNICIAN_ID = %s AND STATUS != 'resolved' AND STATUS != 'closed'
             """
 
@@ -1440,7 +1416,7 @@ def reset_technician_workloads():
 
             # Update the technician's workload to match actual tickets
             update_query = f"""
-                UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
+                UPDATE {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA
                 SET CURRENT_WORKLOAD = %s
                 WHERE TECHNICIAN_ID = %s
             """
@@ -1464,50 +1440,31 @@ def reset_technician_workloads():
         raise HTTPException(status_code=500, detail=f"Failed to reset workloads: {str(e)}")
 
 @app.get("/admin/technician-credentials")
-def get_technician_credentials():
-    """Get all technician credentials for testing purposes"""
-    try:
-        if not snowflake_conn:
-            raise HTTPException(status_code=503, detail="Database connection unavailable")
-
-        # Get all technician credentials
-        query = f"""
-            SELECT TECHNICIAN_ID, NAME, EMAIL, TECHNICIAN_PASSWORD
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
-            ORDER BY TECHNICIAN_ID
-        """
-
-        results = snowflake_conn.execute_query(query)
-
-        credentials = []
-        for tech in results:
-            credentials.append({
-                "technician_id": tech.get("TECHNICIAN_ID"),
-                "name": tech.get("NAME"),
-                "email": tech.get("EMAIL"),
-                "password": tech.get("TECHNICIAN_PASSWORD")
-            })
-
-        return {
-            "message": "Technician credentials retrieved",
-            "credentials": credentials,
-            "success": True
-        }
-
-    except Exception as e:
-        logger.error(f"Failed to get technician credentials: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get technician credentials: {str(e)}")
+def get_technician_credentials(ctx: TenantContext = Depends(_require_admin_ctx)):
+    """Disabled: plaintext credentials are never exposed through APIs."""
+    audit_logger.record(
+        action="CREDENTIAL_ENDPOINT_BLOCKED",
+        outcome="DENIED",
+        organisation_id=ctx.organisation_id,
+        identity_id=ctx.identity_id,
+        role=ctx.role,
+        target="/admin/technician-credentials",
+    )
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Endpoint disabled: plaintext passwords are never returned through APIs",
+    )
 
 @app.post("/admin/fix-workload-data-types")
-def fix_workload_data_types():
-    """Fix workload data types and reset all workloads to correct values"""
+def fix_workload_data_types(ctx: TenantContext = Depends(_require_admin_ctx)):
+    """Fix workload data types and reset all workloads to correct values (admin-only)."""
     try:
         if not snowflake_conn:
             raise HTTPException(status_code=503, detail="Database connection unavailable")
 
-        # Step 1: Reset all workloads to 0 first
+        # Step 1: Reset all workloads to 0 first in caller's schema
         reset_query = f"""
-            UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
+            UPDATE {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA
             SET CURRENT_WORKLOAD = 0
         """
         snowflake_conn.execute_query(reset_query)
@@ -1518,7 +1475,7 @@ def fix_workload_data_types():
         # Get all technicians
         tech_query = f"""
             SELECT TECHNICIAN_ID, NAME
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
+            FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA
             ORDER BY TECHNICIAN_ID
         """
         technicians = snowflake_conn.execute_query(tech_query)
@@ -1529,7 +1486,7 @@ def fix_workload_data_types():
             # Count actual tickets for this technician (only non-resolved/closed)
             count_query = f"""
                 SELECT COUNT(*) as actual_workload
-                FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+                FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
                 WHERE TECHNICIAN_ID = %s
                 AND STATUS NOT IN ('resolved', 'closed', 'Resolved', 'Closed')
             """
@@ -1539,7 +1496,7 @@ def fix_workload_data_types():
 
             # Update with integer value
             update_query = f"""
-                UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
+                UPDATE {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA
                 SET CURRENT_WORKLOAD = %s
                 WHERE TECHNICIAN_ID = %s
             """
@@ -1565,33 +1522,44 @@ def fix_workload_data_types():
 # Dummy ticket deletion completed successfully via external script
 
 @app.get("/tickets/closed", response_model=List[dict])
-def get_closed_tickets(limit: int = Query(50, le=100), offset: int = 0):
-    """Get closed/resolved tickets from CTTC_MOCK_CLOSED_TICKETS table"""
+def get_closed_tickets(
+    limit: int = Query(50, le=100),
+    offset: int = 0,
+    ctx: TenantContext = Depends(get_tenant_context),
+):
+    """Get closed/resolved tickets scoped by TenantContext and subscriber ownership."""
     try:
-        if not snowflake_conn:
-            raise HTTPException(status_code=503, detail="Database connection unavailable")
+        if not (snowflake_conn and snowflake_conn.is_connected()):
+            all_rows = [t for t in get_all_tickets_realtime() if ticket_belongs_to_org(t, ctx)]
+            closed_local = [
+                t for t in all_rows
+                if str(t.get("STATUS") or t.get("status") or "").strip().lower() in ("resolved", "closed", "completed")
+            ]
+            if ctx.role == "user":
+                closed_local = [sanitize_ticket_for_context(t, ctx) for t in closed_local if ticket_belongs_to_user(t, ctx)]
+            return closed_local[offset:offset + limit]
 
         cursor = snowflake_conn.conn.cursor()
 
-        # Check if CTTC_MOCK_CLOSED_TICKETS table exists, if not return empty list
+        # Check if CTTC_MOCK_CLOSED_TICKETS table exists in caller's schema
         check_table_query = """
         SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES
-        WHERE TABLE_SCHEMA = 'PUBLIC' AND TABLE_NAME = 'CTTC_MOCK_CLOSED_TICKETS'
+        WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'CTTC_MOCK_CLOSED_TICKETS'
         """
-        cursor.execute(check_table_query)
+        cursor.execute(check_table_query, (ctx.schema,))
         table_exists = cursor.fetchone()[0] > 0
 
         if not table_exists:
             cursor.close()
             return []
 
-        # Get closed tickets
+        # Get closed tickets inside caller's schema
         query = f"""
         SELECT
             TICKETNUMBER, TITLE, DESCRIPTION, TICKETTYPE, TICKETCATEGORY,
             ISSUETYPE, SUBISSUETYPE, DUEDATETIME, PRIORITY, STATUS, RESOLUTION,
             TECHNICIANEMAIL, TECHNICIAN_ID, USEREMAIL, USERID, PHONENUMBER, CLOSED_AT, ORIGINAL_CREATED_AT
-        FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_CLOSED_TICKETS
+        FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_CLOSED_TICKETS
         ORDER BY CLOSED_AT DESC
         LIMIT %s OFFSET %s
         """
@@ -1623,27 +1591,33 @@ def get_closed_tickets(limit: int = Query(50, le=100), offset: int = 0):
                 "closed_at": str(row[16]) if row[16] else None,
                 "original_created_at": str(row[17]) if row[17] else None
             }
-            tickets.append(ticket)
+            if not ticket_belongs_to_org(ticket, ctx):
+                continue
+            if ctx.role == "user" and not ticket_belongs_to_user(ticket, ctx):
+                continue
+            tickets.append(sanitize_ticket_for_context(ticket, ctx))
 
         return tickets
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to retrieve closed tickets: {str(e)}")
 
 @app.get("/tickets/stats")
-def get_tickets_stats():
-    """Get ticket statistics by status and priority in real-time"""
+def get_tickets_stats(ctx: TenantContext = Depends(require_staff)):
+    """Get ticket statistics by status and priority in real-time (staff only)."""
     try:
         if snowflake_conn and snowflake_conn.is_connected():
             try:
                 status_query = f"""
                     SELECT STATUS, COUNT(*) as count
-                    FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+                    FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
                     GROUP BY STATUS
                 """
                 priority_query = f"""
                     SELECT PRIORITY, COUNT(*) as count
-                    FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+                    FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
                     GROUP BY PRIORITY
                 """
 
@@ -1658,7 +1632,7 @@ def get_tickets_stats():
             except Exception as e_sf:
                 logger.warning(f"Snowflake stats query error, falling back to local: {e_sf}")
 
-        all_tickets = get_all_tickets_realtime()
+        all_tickets = [t for t in get_all_tickets_realtime(ctx.organisation_id, ctx.schema) if ticket_belongs_to_org(t, ctx)]
         by_status = {}
         by_priority = {}
         for t in all_tickets:
@@ -1676,12 +1650,21 @@ def get_tickets_stats():
 
 @app.get("/analytics/{technician_id}")
 @app.get("/analytics")
-def get_technician_analytics(technician_id: Optional[str] = "all"):
-    """Get real-time analytics dashboard data for technician performance, weekly charts, categories, and priority trends"""
+def get_technician_analytics(technician_id: Optional[str] = "all", ctx: TenantContext = Depends(require_staff)):
+    """Get real-time analytics dashboard data for authorised technician or admin."""
     try:
-        all_tickets = get_all_tickets_realtime()
-
         tech_clean = (technician_id or "all").strip().lower()
+        if ctx.role == "technician":
+            allowed_self = {
+                (ctx.username or "").lower(),
+                (ctx.role_entity_id or "").lower(),
+                (ctx.email or "").lower(),
+                "all",
+            }
+            if tech_clean not in allowed_self:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorised to view another technician's analytics")
+
+        all_tickets = [t for t in get_all_tickets_realtime(ctx.organisation_id, ctx.schema) if ticket_belongs_to_org(t, ctx)]
 
         # Map common technician usernames / roles to possible ticket technician references in Snowflake
         tech_alias_map = {
@@ -1699,14 +1682,10 @@ def get_technician_analytics(technician_id: Optional[str] = "all"):
             t_email = str(t.get("TECHNICIANEMAIL") or t.get("technician_email") or "").strip().lower()
             t_assigned = str(t.get("ASSIGNED_TECHNICIAN") or t.get("assigned_technician") or "").strip().lower()
 
-            if tech_clean in ["all", "", "admin"]:
+            if tech_clean in ["all", "", "admin"] and ctx.role == "admin":
                 my_tickets.append(t)
             elif any(m in t_id or m in t_email or m in t_assigned for m in allowed_matches if m):
                 my_tickets.append(t)
-
-        if not my_tickets:
-            # Fallback to all tickets if none specifically assigned yet
-            my_tickets = all_tickets
 
         # 1. Personal metrics
         resolved_tickets = [
@@ -1893,6 +1872,8 @@ def get_technician_analytics(technician_id: Optional[str] = "all"):
             "status_data": status_data,
             "team_comparison": team_comparison
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error computing analytics: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to get analytics: {str(e)}")
@@ -1913,8 +1894,12 @@ except ImportError:
         load_full_graph = lambda: {"nodes": [], "relationships": [], "summary": {}}
 
 @app.get("/ontology/topology")
-def get_ontology_topology(detail_level: int = Query(2, ge=1, le=3), site: Optional[str] = None):
-    """Retrieve full or filtered network ontology topology"""
+def get_ontology_topology(
+    detail_level: int = Query(2, ge=1, le=3),
+    site: Optional[str] = None,
+    ctx: TenantContext = Depends(require_org_feature("network_ontology")),
+):
+    """Retrieve full or filtered network ontology topology (feature-gated per org)."""
     try:
         return get_topology(detail_level=detail_level, site_filter=site)
     except Exception as e:
@@ -1922,8 +1907,11 @@ def get_ontology_topology(detail_level: int = Query(2, ge=1, le=3), site: Option
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/ontology/blast-radius/{target_id}")
-def get_ontology_blast_radius(target_id: str):
-    """Compute downstream impact for defect or device"""
+def get_ontology_blast_radius(
+    target_id: str,
+    ctx: TenantContext = Depends(require_org_feature("network_ontology")),
+):
+    """Compute downstream impact for defect or device (feature-gated per org)."""
     try:
         return compute_blast_radius(target_id)
     except Exception as e:
@@ -1931,8 +1919,8 @@ def get_ontology_blast_radius(target_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/ontology/data")
-def get_raw_ontology_data():
-    """Get complete raw ontology payload including findings and incident simulation"""
+def get_raw_ontology_data(ctx: TenantContext = Depends(require_org_feature("network_ontology"))):
+    """Get complete raw ontology payload (feature-gated per org)."""
     try:
         return load_ontology_data()
     except Exception as e:
@@ -1940,8 +1928,11 @@ def get_raw_ontology_data():
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/ontology/full-graph")
-def get_full_graph_dataset(refresh: bool = False):
-    """Get complete 1,190 nodes and 1,511 relationships graph dataset"""
+def get_full_graph_dataset(
+    refresh: bool = False,
+    ctx: TenantContext = Depends(require_org_feature("network_ontology")),
+):
+    """Get complete graph dataset (feature-gated per org)."""
     try:
         return load_full_graph(reload=refresh)
     except Exception as e:
@@ -1950,15 +1941,42 @@ def get_full_graph_dataset(refresh: bool = False):
 
 
 @app.get("/tickets", response_model=List[dict])
-def get_all_tickets(limit: int = Query(100, le=500), offset: int = 0, status: Optional[str] = None, priority: Optional[str] = None, user_email: Optional[str] = None):
+def get_all_tickets(
+    limit: int = Query(100, le=500),
+    offset: int = 0,
+    status_filter: Optional[str] = Query(None, alias="status"),
+    priority: Optional[str] = None,
+    user_email: Optional[str] = None,
+    ctx: TenantContext = Depends(get_tenant_context),
+):
     try:
-        all_rows = get_all_tickets_realtime()
+        if ctx.role.lower() == "user" and user_email:
+            req_u = user_email.strip().lower()
+            allowed_self = {
+                (ctx.email or "").strip().lower(),
+                (ctx.username or "").strip().lower(),
+                (ctx.role_entity_id or "").strip().lower(),
+            }
+            if req_u not in allowed_self:
+                audit_logger.record(
+                    action="SUBSCRIBER_IDOR_BLOCKED",
+                    outcome="REJECTED",
+                    organisation_id=ctx.organisation_id,
+                    identity_id=ctx.identity_id,
+                    role=ctx.role,
+                    target=f"user_email={req_u}",
+                )
+                raise HTTPException(status_code=403, detail="Not authorised to view another subscriber's tickets")
+
+        all_rows = [t for t in get_all_tickets_realtime() if ticket_belongs_to_org(t, ctx)]
         filtered = []
-        status_clean = status.strip().lower() if status else None
+        status_clean = status_filter.strip().lower() if status_filter else None
         priority_clean = priority.strip().lower() if priority else None
         user_clean = user_email.strip().lower() if user_email else None
 
         for row in all_rows:
+            if ctx.role.lower() == "user" and not ticket_belongs_to_user(row, ctx):
+                continue
             if status_clean and status_clean != 'all':
                 row_status = str(row.get("STATUS") or row.get("status") or "").strip().lower()
                 if row_status != status_clean:
@@ -1972,51 +1990,60 @@ def get_all_tickets(limit: int = Query(100, le=500), offset: int = 0, status: Op
                 row_uid = str(row.get("USERID") or row.get("user_id") or "").strip().lower()
                 if user_clean not in row_uemail and user_clean not in row_uid:
                     continue
-            filtered.append(row)
+            filtered.append(sanitize_ticket_for_context(row, ctx))
 
-        return filtered[offset:offset+limit]
+        return filtered[offset:offset + limit]
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to retrieve tickets: {e}")
         return []
 
 @app.get("/tickets/{ticket_number}")
-def get_ticket(ticket_number: str):
+def get_ticket(ticket_number: str, ctx: TenantContext = Depends(get_tenant_context)):
     try:
+        found_row = None
         if snowflake_conn and snowflake_conn.is_connected():
             try:
                 ticket_dot = ticket_number.strip().replace('-', '.')
                 ticket_dash = ticket_number.strip().replace('.', '-')
-                query = f"SELECT * FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s"
+                query = f"SELECT * FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s"
                 results = snowflake_conn.execute_query(query, (ticket_dot, ticket_dash))
                 if results:
-                    return results[0]
-
-                # Check closed tickets table as well
-                query_closed = f"SELECT * FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_CLOSED_TICKETS WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s"
-                results_closed = snowflake_conn.execute_query(query_closed, (ticket_dot, ticket_dash))
-                if results_closed:
-                    row = dict(results_closed[0])
-                    if not row.get("CREATED_AT") and (row.get("ORIGINAL_CREATED_AT") or row.get("original_created_at")):
-                        row["CREATED_AT"] = row.get("ORIGINAL_CREATED_AT") or row.get("original_created_at")
-                    return row
+                    found_row = results[0]
+                else:
+                    query_closed = f"SELECT * FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_CLOSED_TICKETS WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s"
+                    results_closed = snowflake_conn.execute_query(query_closed, (ticket_dot, ticket_dash))
+                    if results_closed:
+                        row = dict(results_closed[0])
+                        if not row.get("CREATED_AT") and (row.get("ORIGINAL_CREATED_AT") or row.get("original_created_at")):
+                            row["CREATED_AT"] = row.get("ORIGINAL_CREATED_AT") or row.get("original_created_at")
+                        found_row = row
             except Exception as e_sf:
                 logger.error(f"Snowflake get_ticket error: {e_sf}")
 
-        # Local fallback via get_all_tickets_realtime
-        all_t = get_all_tickets_realtime()
-        for t in all_t:
-            t_num = str(t.get("TICKETNUMBER") or t.get("ticket_number") or "").strip()
-            if t_num in {ticket_number, ticket_number.replace('-', '.'), ticket_number.replace('.', '-')}:
-                return t
+        if found_row is None:
+            all_t = get_all_tickets_realtime(ctx.organisation_id, ctx.schema)
+            for t in all_t:
+                t_num = str(t.get("TICKETNUMBER") or t.get("ticket_number") or "").strip()
+                if t_num in {ticket_number, ticket_number.replace('-', '.'), ticket_number.replace('.', '-')}:
+                    found_row = t
+                    break
 
-        raise HTTPException(status_code=404, detail="Ticket not found")
+        if found_row is None or not ticket_belongs_to_org(found_row, ctx):
+            raise HTTPException(status_code=404, detail="Ticket not found")
+
+        if ctx.role.lower() == "user" and not ticket_belongs_to_user(found_row, ctx):
+            raise HTTPException(status_code=403, detail="Not authorised to access this ticket")
+
+        return sanitize_ticket_for_context(found_row, ctx)
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to retrieve ticket: {str(e)}")
 
 @app.get("/tickets/{ticket_number}/technician", response_model=TechnicianResponse)
-def get_technician(ticket_number: str):
+def get_technician(ticket_number: str, ctx: TenantContext = Depends(get_tenant_context)):
     try:
         if not snowflake_conn:
             raise HTTPException(status_code=503, detail="Database connection unavailable")
@@ -2024,14 +2051,16 @@ def get_technician(ticket_number: str):
         ticket_dot = ticket_number.strip().replace('-', '.')
         ticket_dash = ticket_number.strip().replace('.', '-')
 
-        # Get ticket first to get technician email
-        query = f"SELECT * FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s"
+        # Get ticket first inside caller's schema to get technician email
+        query = f"SELECT * FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s"
         results = snowflake_conn.execute_query(query, (ticket_dot, ticket_dash))
 
-        if not results:
+        if not results or not ticket_belongs_to_org(results[0], ctx):
             raise HTTPException(status_code=404, detail="Ticket not found")
 
         ticket = results[0]
+        if ctx.role.lower() == "user" and not ticket_belongs_to_user(ticket, ctx):
+            raise HTTPException(status_code=403, detail="Not authorised to access this ticket")
 
         technician_email = ticket.get('TECHNICIANEMAIL')
         if not technician_email:
@@ -2048,8 +2077,8 @@ def get_technician(ticket_number: str):
         raise HTTPException(status_code=500, detail=f"Failed to retrieve technician: {str(e)}")
 
 @app.post("/tickets/{ticket_number}/assign")
-def assign_ticket(ticket_number: str, assignment_data: dict):
-    """Assign a ticket to a technician with proper workload management directly in Snowflake"""
+def assign_ticket(ticket_number: str, assignment_data: dict, ctx: TenantContext = Depends(require_staff)):
+    """Assign a ticket to a same-organisation technician (staff only)."""
     try:
         if not snowflake_conn:
             raise HTTPException(status_code=503, detail="Database connection unavailable")
@@ -2060,25 +2089,25 @@ def assign_ticket(ticket_number: str, assignment_data: dict):
 
         backend_tech_id = technician_id
 
-        # Fetch the technician's email dynamically
+        # Fetch the technician's email dynamically within caller's org schema ONLY
         get_email_query = f"""
-        SELECT EMAIL FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA WHERE TECHNICIAN_ID = %s
+        SELECT EMAIL FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA WHERE TECHNICIAN_ID = %s
         """
         email_result = snowflake_conn.execute_query(get_email_query, (backend_tech_id,))
         if not email_result or not email_result[0].get('EMAIL'):
-            raise HTTPException(status_code=404, detail=f"Technician email not found for ID {backend_tech_id}")
+            raise HTTPException(status_code=404, detail=f"Technician not found in organisation for ID {backend_tech_id}")
         technician_email = email_result[0]['EMAIL']
 
         ticket_dot = ticket_number.strip().replace('-', '.')
         ticket_dash = ticket_number.strip().replace('.', '-')
 
-        # First, get the current ticket data to check if it's already assigned
+        # Get current ticket data within caller's org schema ONLY
         get_ticket_query = f"""
-        SELECT TECHNICIAN_ID, STATUS FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+        SELECT TECHNICIAN_ID, STATUS FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
         WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s
         """
         ticket_result = snowflake_conn.execute_query(get_ticket_query, (ticket_dot, ticket_dash))
-        if not ticket_result:
+        if not ticket_result or not ticket_belongs_to_org(ticket_result[0], ctx):
             raise HTTPException(status_code=404, detail="Ticket not found")
         current_ticket = ticket_result[0]
         previous_technician_id = current_ticket.get('TECHNICIAN_ID')
@@ -2086,28 +2115,18 @@ def assign_ticket(ticket_number: str, assignment_data: dict):
 
         # Update the ticket with the new assigned technician and email directly in Snowflake
         update_ticket_query = f"""
-        UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+        UPDATE {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
         SET TECHNICIAN_ID = %s, TECHNICIANEMAIL = %s, STATUS = 'Assigned'
         WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s
         """
         snowflake_conn.execute_query(update_ticket_query, (backend_tech_id, technician_email, ticket_dot, ticket_dash))
 
-        # Handle workload changes:
-        if previous_technician_id and previous_technician_id != backend_tech_id:
-            decrement_workload_query = f"""
-            UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
-            SET CURRENT_WORKLOAD = GREATEST(CURRENT_WORKLOAD - 1, 0)
-            WHERE TECHNICIAN_ID = %s
-            """
-            snowflake_conn.execute_query(decrement_workload_query, (previous_technician_id,))
-
-        increment_workload_query = f"""
-        UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
-        SET CURRENT_WORKLOAD = CURRENT_WORKLOAD + 1
-        WHERE TECHNICIAN_ID = %s
-        """
-        snowflake_conn.execute_query(increment_workload_query, (backend_tech_id,))
-        print(f"✅ Incremented workload for new technician {backend_tech_id}")
+        # Recalculate technician workload strictly for affected technician IDs (never org-wide total)
+        wl_stmt = build_technician_workload_update_sql(
+            SF_DATABASE, ctx.schema, [x for x in (previous_technician_id, backend_tech_id) if x]
+        )
+        if wl_stmt:
+            snowflake_conn.execute_query(wl_stmt[0], wl_stmt[1])
 
         if previous_technician_id and previous_technician_id != backend_tech_id:
             message = f"Ticket {ticket_number} reassigned from {previous_technician_id} to {technician_id}. Workload and email updated."
@@ -2258,10 +2277,11 @@ def update_local_ticket_csv(ticket_number: str, status: Optional[str] = None, pr
 
     return updated_record or {"ticket_number": ticket_number, "status": status, "priority": priority}
 
-def sync_ticket_to_closed_table_snowflake(ticket_number: str):
-    """Sync a closed/resolved ticket into SF_DATABASE.SF_SCHEMA.CTTC_MOCK_CLOSED_TICKETS table in Snowflake"""
+def sync_ticket_to_closed_table_snowflake(ticket_number: str, schema_name: Optional[str] = None):
+    """Sync a closed/resolved ticket into SF_DATABASE.<org_schema>.CTTC_MOCK_CLOSED_TICKETS table in Snowflake"""
     if not snowflake_conn or not snowflake_conn.is_connected():
         return
+    target_schema = (schema_name or SF_SCHEMA).strip().upper()
     try:
         # Make sure the closed table has the MTTR columns before merging into them
         try:
@@ -2271,7 +2291,7 @@ def sync_ticket_to_closed_table_snowflake(ticket_number: str):
         ticket_dot = ticket_number.strip().replace('-', '.')
         ticket_dash = ticket_number.strip().replace('.', '-')
         sync_sql = f"""
-        MERGE INTO {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_CLOSED_TICKETS target
+        MERGE INTO {SF_DATABASE}.{target_schema}.CTTC_MOCK_CLOSED_TICKETS target
         USING (
             SELECT 
                 TICKETNUMBER, TITLE, DESCRIPTION, TICKETTYPE, TICKETCATEGORY,
@@ -2281,7 +2301,7 @@ def sync_ticket_to_closed_table_snowflake(ticket_number: str):
                 RESOLVED_AT,
                 COALESCE(CLOSED_AT, CURRENT_TIMESTAMP()) AS CLOSED_AT,
                 TIME_SPENT_MINUTES
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+            FROM {SF_DATABASE}.{target_schema}.CTTC_MOCK_TICKETS
             WHERE (TICKETNUMBER = %s OR TICKETNUMBER = %s)
               AND LOWER(STATUS) IN ('closed', 'resolved', 'complete', 'completed')
         ) source
@@ -2324,21 +2344,22 @@ def sync_ticket_to_closed_table_snowflake(ticket_number: str):
     except Exception as e:
         logger.error(f"Error syncing ticket to CTTC_MOCK_CLOSED_TICKETS in Snowflake: {e}")
 
-def remove_from_closed_table_snowflake(ticket_number: str):
+def remove_from_closed_table_snowflake(ticket_number: str, schema_name: Optional[str] = None):
     """Remove ticket from CTTC_MOCK_CLOSED_TICKETS if reopened"""
     if not snowflake_conn or not snowflake_conn.is_connected():
         return
+    target_schema = (schema_name or SF_SCHEMA).strip().upper()
     try:
         ticket_dot = ticket_number.strip().replace('-', '.')
         ticket_dash = ticket_number.strip().replace('.', '-')
-        del_sql = f"DELETE FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_CLOSED_TICKETS WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s"
+        del_sql = f"DELETE FROM {SF_DATABASE}.{target_schema}.CTTC_MOCK_CLOSED_TICKETS WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s"
         snowflake_conn.execute_query(del_sql, (ticket_dot, ticket_dash))
     except Exception as e:
         logger.error(f"Error removing ticket from CTTC_MOCK_CLOSED_TICKETS: {e}")
 
 @app.patch("/tickets/{ticket_number}/status")
-def update_ticket_status(ticket_number: str, status_data: dict):
-    """Update ticket status and handle workload changes directly in Snowflake"""
+def update_ticket_status(ticket_number: str, status_data: dict, ctx: TenantContext = Depends(require_staff)):
+    """Update ticket status and handle workload changes directly in Snowflake (staff only)."""
     try:
         new_status = status_data.get('status')
         if not new_status:
@@ -2350,9 +2371,9 @@ def update_ticket_status(ticket_number: str, status_data: dict):
                 ticket_dot = ticket_number.strip().replace('-', '.')
                 ticket_dash = ticket_number.strip().replace('.', '-')
 
-                # Get current ticket data to check technician assignment
+                # Get current ticket data within caller's schema
                 get_ticket_query = f"""
-                SELECT TECHNICIAN_ID, STATUS FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+                SELECT TECHNICIAN_ID, STATUS FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
                 WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s
                 """
                 ticket_result = snowflake_conn.execute_query(get_ticket_query, (ticket_dot, ticket_dash))
@@ -2363,42 +2384,32 @@ def update_ticket_status(ticket_number: str, status_data: dict):
 
                     # Update the ticket status directly in Snowflake
                     update_query = f"""
-                    UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+                    UPDATE {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
                     SET STATUS = %s
                     WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s
                     """
                     snowflake_conn.execute_query(update_query, (new_status, ticket_dot, ticket_dash))
 
-                    # Synchronize with SF_DATABASE.SF_SCHEMA.CTTC_MOCK_CLOSED_TICKETS table
-                    if new_status.lower() in ['resolved', 'closed', 'complete', 'completed']:
-                        sync_ticket_to_closed_table_snowflake(ticket_number)
-                    else:
-                        remove_from_closed_table_snowflake(ticket_number)
+                    if ctx.organisation_id == "CTTC":
+                        # Synchronize with SF_DATABASE.CTTC.CTTC_MOCK_CLOSED_TICKETS table
+                        if new_status.lower() in ['resolved', 'closed', 'complete', 'completed']:
+                            sync_ticket_to_closed_table_snowflake(ticket_number, schema_name=ctx.schema)
+                        else:
+                            remove_from_closed_table_snowflake(ticket_number, schema_name=ctx.schema)
 
-                    # Handle workload changes based on status transitions
+                    # Recalculate affected technician workload cleanly within tenant schema
                     if technician_id:
-                        new_st = new_status.lower()
-                        old_st = str(current_status or '').lower()
-                        if new_st in ['resolved', 'closed', 'complete', 'completed'] and old_st not in ['resolved', 'closed', 'complete', 'completed']:
-                            decrement_workload_query = f"""
-                            UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
-                            SET CURRENT_WORKLOAD = GREATEST(CURRENT_WORKLOAD - 1, 0)
-                            WHERE TECHNICIAN_ID = %s
-                            """
-                            snowflake_conn.execute_query(decrement_workload_query, (technician_id,))
-                        elif old_st in ['resolved', 'closed', 'complete', 'completed'] and new_st not in ['resolved', 'closed', 'complete', 'completed']:
-                            increment_workload_query = f"""
-                            UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
-                            SET CURRENT_WORKLOAD = CURRENT_WORKLOAD + 1
-                            WHERE TECHNICIAN_ID = %s
-                            """
-                            snowflake_conn.execute_query(increment_workload_query, (technician_id,))
+                        wl_stmt = build_technician_workload_update_sql(SF_DATABASE, ctx.schema, [technician_id])
+                        if wl_stmt:
+                            snowflake_conn.execute_query(wl_stmt[0], wl_stmt[1])
                     sf_updated = True
             except Exception as e_sf:
                 logger.error(f"Snowflake status update error: {e_sf}")
+        elif ctx.organisation_id != "CTTC":
+            raise HTTPException(status_code=503, detail="Database connection unavailable for organisation")
 
-        # Synchronize local CSV as backup
-        local_updated = update_local_ticket_csv(ticket_number, status=new_status)
+        # Synchronize local CSV as backup ONLY for CTTC
+        local_updated = update_local_ticket_csv(ticket_number, status=new_status) if ctx.organisation_id == "CTTC" else False
 
         if not sf_updated and not local_updated:
             raise HTTPException(status_code=404, detail=f"Ticket {ticket_number} not found")
@@ -2410,22 +2421,22 @@ def update_ticket_status(ticket_number: str, status_data: dict):
         raise HTTPException(status_code=500, detail=f"Failed to update ticket status: {str(e)}")
 
 @app.post("/tickets/{ticket_number}/email-customer")
-def email_customer(ticket_number: str, request: EmailCustomerRequest):
-    """Send a status/work-note update email to the ticket's customer."""
+def email_customer(ticket_number: str, request: EmailCustomerRequest, ctx: TenantContext = Depends(require_staff)):
+    """Send a status/work-note update email to the ticket's customer (staff only)."""
     try:
         ticket = None
         if snowflake_conn and snowflake_conn.is_connected():
             try:
                 ticket_dot = ticket_number.strip().replace('-', '.')
                 ticket_dash = ticket_number.strip().replace('.', '-')
-                query = f"SELECT * FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s"
+                query = f"SELECT * FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s"
                 results = snowflake_conn.execute_query(query, (ticket_dot, ticket_dash))
                 if results:
                     ticket = results[0]
             except Exception:
                 pass
 
-        if not ticket:
+        if not ticket and ctx.organisation_id == "CTTC":
             import csv
             csv_path = os.path.join(parent_dir, "data", "TICKETS.csv")
             if os.path.exists(csv_path):
@@ -2459,9 +2470,9 @@ def email_customer(ticket_number: str, request: EmailCustomerRequest):
         raise HTTPException(status_code=500, detail=f"Failed to email customer: {str(e)}")
 
 @app.patch("/tickets/{ticket_number}", response_model=TicketUpdateResponse)
-def update_ticket_status_priority(ticket_number: str, update_request: TicketUpdateRequest):
+def update_ticket_status_priority(ticket_number: str, update_request: TicketUpdateRequest, ctx: TenantContext = Depends(require_staff)):
     """
-    Update ticket status, priority, time spent, and/or work note directly in Snowflake.
+    Update ticket status, priority, time spent, and/or work note directly in Snowflake (staff only).
     """
     try:
         if not update_request.status and not update_request.priority and not update_request.work_note and not update_request.time_spent:
@@ -2479,7 +2490,7 @@ def update_ticket_status_priority(ticket_number: str, update_request: TicketUpda
                 ticket_dot = ticket_number.strip().replace('-', '.')
                 ticket_dash = ticket_number.strip().replace('.', '-')
 
-                get_ticket_query = f"SELECT * FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s"
+                get_ticket_query = f"SELECT * FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s"
                 ticket_result = snowflake_conn.execute_query(get_ticket_query, (ticket_dot, ticket_dash))
 
                 if ticket_result:
@@ -2591,25 +2602,25 @@ def update_ticket_status_priority(ticket_number: str, update_request: TicketUpda
                         updated_fields['work_note'] = work_note_text
 
                     if update_parts:
-                        update_query = f"UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS SET {', '.join(update_parts)} WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s"
+                        update_query = f"UPDATE {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS SET {', '.join(update_parts)} WHERE TICKETNUMBER = %s OR TICKETNUMBER = %s"
                         update_values.extend([ticket_dot, ticket_dash])
                         snowflake_conn.execute_query(update_query, tuple(update_values))
                         sf_updated = True
 
-                    # Synchronize with SF_DATABASE.SF_SCHEMA.CTTC_MOCK_CLOSED_TICKETS table if status was updated
+                    # Synchronize with caller schema CTTC_MOCK_CLOSED_TICKETS table if status was updated
                     if update_request.status:
                         if update_request.status.lower() in ['resolved', 'closed', 'complete', 'completed']:
-                            sync_ticket_to_closed_table_snowflake(ticket_number)
+                            sync_ticket_to_closed_table_snowflake(ticket_number, schema_name=ctx.schema)
                         else:
-                            remove_from_closed_table_snowflake(ticket_number)
+                            remove_from_closed_table_snowflake(ticket_number, schema_name=ctx.schema)
 
-                    # Handle technician workload
+                    # Handle technician workload strictly inside caller schema
                     if update_request.status and technician_id:
                         new_st = update_request.status.lower()
                         old_st = str(current_status or '').lower()
                         if new_st in ['resolved', 'closed', 'complete', 'completed'] and old_st not in ['resolved', 'closed', 'complete', 'completed']:
                             decrement_workload_query = f"""
-                            UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
+                            UPDATE {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA
                             SET CURRENT_WORKLOAD = GREATEST(CURRENT_WORKLOAD - 1, 0)
                             WHERE TECHNICIAN_ID = %s
                             """
@@ -2617,7 +2628,7 @@ def update_ticket_status_priority(ticket_number: str, update_request: TicketUpda
                             workload_updated = True
                         elif old_st in ['resolved', 'closed', 'complete', 'completed'] and new_st not in ['resolved', 'closed', 'complete', 'completed']:
                             increment_workload_query = f"""
-                            UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
+                            UPDATE {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA
                             SET CURRENT_WORKLOAD = CURRENT_WORKLOAD + 1
                             WHERE TECHNICIAN_ID = %s
                             """
@@ -2677,7 +2688,7 @@ class EscalationResponse(BaseModel):
     manager_email: str
 
 @app.post("/tickets/{ticket_number}/escalate", response_model=EscalationResponse)
-def escalate_ticket(ticket_number: str, escalation_data: EscalationRequest):
+def escalate_ticket(ticket_number: str, escalation_data: EscalationRequest, ctx: TenantContext = Depends(require_staff)):
     """
     Escalate a ticket to management with email notification.
     
@@ -2690,9 +2701,9 @@ def escalate_ticket(ticket_number: str, escalation_data: EscalationRequest):
         if not snowflake_conn:
             raise HTTPException(status_code=503, detail="Database connection unavailable")
 
-        # Get current ticket data
+        # Get current ticket data inside caller's schema
         get_ticket_query = f"""
-        SELECT * FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER = %s
+        SELECT * FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER = %s
         """
         cursor = snowflake_conn.conn.cursor()
         cursor.execute(get_ticket_query, (ticket_number,))
@@ -2705,9 +2716,9 @@ def escalate_ticket(ticket_number: str, escalation_data: EscalationRequest):
         column_names = [desc[0] for desc in cursor.description]
         ticket_dict = dict(zip(column_names, ticket_data))
 
-        # Update ticket status to Escalated
+        # Update ticket status to Escalated inside caller's schema
         update_query = f"""
-        UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+        UPDATE {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
         SET STATUS = 'Escalated'
         WHERE TICKETNUMBER = %s
         """
@@ -2783,7 +2794,7 @@ class ReminderResponse(BaseModel):
     reminder_sent: bool
 
 @app.post("/api/tickets/send-reminder", response_model=ReminderResponse)
-def send_due_date_reminder(reminder_data: ReminderRequest):
+def send_due_date_reminder(reminder_data: ReminderRequest, ctx: TenantContext = Depends(require_staff)):
     """
     Send due date reminder email to assigned technician.
     
@@ -3136,9 +3147,9 @@ def ensure_technician_id_column():
         return False
 
 @app.post("/tickets", status_code=201, response_model=TicketResponse)
-def create_ticket(request: TicketCreateRequest):
+def create_ticket(request: TicketCreateRequest, http_request: Request, ctx: TenantContext = Depends(get_tenant_context)):
     try:
-        print(f"🎫 Creating ticket with title: {request.title}")
+        print(f"🎫 Creating ticket with title: {request.title} (org={ctx.organisation_id})")
 
         # Check if intake agent is available
         if not intake_agent:
@@ -3152,13 +3163,19 @@ def create_ticket(request: TicketCreateRequest):
             p_days = {'critical': 1, 'high': 2, 'medium': 5, 'low': 7}.get(str(request.priority or 'medium').lower(), 5)
             request.due_date = (datetime.now() + timedelta(days=p_days)).strftime("%Y-%m-%d")
 
-        if not request.requester_name or not str(request.requester_name).strip():
-            request.requester_name = "Customer"
+        # For subscribers, enforce authenticated requester identity (never trust spoofed body requester)
+        if ctx.role.lower() == "user":
+            request.requester_name = ctx.full_name or ctx.username or "Customer"
+            request.user_email = ctx.email or ctx.username
+            if not request.phone_number and ctx.phone_number:
+                request.phone_number = ctx.phone_number
+        else:
+            if not request.requester_name or not str(request.requester_name).strip():
+                request.requester_name = ctx.full_name or ctx.username or "Customer"
+            if not request.user_email or not str(request.user_email).strip():
+                request.user_email = ctx.email or ctx.username or ""
 
-        if not request.user_email or not str(request.user_email).strip():
-            request.user_email = "customer@cttc.net"
-
-        # Process the ticket through the complete agentic workflow
+        # Process the ticket through the complete agentic workflow (tenant-scoped)
         result = intake_agent.process_new_ticket(
             ticket_name=request.requester_name,
             ticket_description=request.description,
@@ -3166,7 +3183,9 @@ def create_ticket(request: TicketCreateRequest):
             due_date=request.due_date,
             priority_initial=request.priority or "Medium",
             user_email=request.user_email,
-            phone_number=request.phone_number
+            phone_number=request.phone_number,
+            tenant_context=ctx,
+            idempotency_key=http_request.headers.get("Idempotency-Key"),
         )
 
         if not result:
@@ -3221,17 +3240,31 @@ def create_ticket(request: TicketCreateRequest):
 
         # Extract technician email and ID from assignment result
         assignment_info = assignment.get("assignment_result", assignment) if isinstance(assignment, dict) else {}
-        raw_email = assignment_info.get("technician_email", "")
+        raw_email = assignment_info.get("technician_email") or ""
         raw_id = assignment_info.get("technician_id")
-        raw_name = assignment_info.get("assigned_technician", "")
+        raw_name = assignment_info.get("assigned_technician") or ""
 
-        # Guarantee assignment to a real CTTC technician (never generic 'IT Manager')
-        assigned_technician_name, technician_email, technician_id = resolve_technician_assignment(
-            assigned_name=raw_name,
-            tech_email=raw_email,
-            tech_id=raw_id,
-            issue_type=f"{issue_type} {sub_issue_type} {request.title}"
-        )
+        if ctx.organisation_id == "CTTC":
+            # Preserve CTTC real technician fallback resolution
+            assigned_technician_name, technician_email, technician_id = resolve_technician_assignment(
+                assigned_name=raw_name,
+                tech_email=raw_email,
+                tech_id=raw_id,
+                issue_type=f"{issue_type} {sub_issue_type} {request.title}"
+            )
+        else:
+            assigned_technician_name = raw_name or "Unassigned"
+            technician_email = raw_email
+            technician_id = raw_id or ""
+            if assignment_info.get("admin_alert_required"):
+                audit_logger.record(
+                    action="NO_ELIGIBLE_TECHNICIAN_ADMIN_ALERT",
+                    outcome="ALERT",
+                    organisation_id=ctx.organisation_id,
+                    identity_id=ctx.identity_id,
+                    role=ctx.role,
+                    target=ticket_number,
+                )
 
         print(f"🔍 Technician resolved - Email: '{technician_email}', ID: '{technician_id}', Name: '{assigned_technician_name}'")
 
@@ -3257,7 +3290,7 @@ def create_ticket(request: TicketCreateRequest):
             return sanitized
 
         insert_query = f"""
-            INSERT INTO {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS (
+            INSERT INTO {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS (
                 TICKETNUMBER, TITLE, DESCRIPTION, TICKETTYPE, TICKETCATEGORY,
                 ISSUETYPE, SUBISSUETYPE, DUEDATETIME, PRIORITY, STATUS, RESOLUTION,
                 TECHNICIANEMAIL, TECHNICIAN_ID, USEREMAIL, USERID, PHONENUMBER,
@@ -3297,36 +3330,38 @@ def create_ticket(request: TicketCreateRequest):
             except Exception as e_insert:
                 print(f"⚠️ Snowflake insert query failed: {e_insert}")
 
-        # Always save to local data files as well
-        try:
-            import csv
-            csv_path = os.path.join(parent_dir, "data", "TICKETS.csv")
-            if os.path.exists(csv_path):
-                with open(csv_path, "a", newline="", encoding="utf-8") as f_csv:
-                    _now_iso = datetime.now().isoformat()
-                    field_order = [
-                        "TICKETNUMBER", "TITLE", "DESCRIPTION", "TICKETTYPE", "TICKETCATEGORY",
-                        "ISSUETYPE", "SUBISSUETYPE", "DUEDATETIME", "PRIORITY", "STATUS", "RESOLUTION",
-                        "TECHNICIANEMAIL", "TECHNICIAN_ID", "USEREMAIL", "USERID", "PHONENUMBER",
-                        "TIME_SPENT", "CREATED_AT", "ASSIGNED_AT", "RESOLVED_AT", "CLOSED_AT", "TIME_SPENT_MINUTES"
-                    ]
-                    writer = csv.DictWriter(f_csv, fieldnames=field_order)
-                    writer.writerow({
-                        "TICKETNUMBER": ticket_number, "TITLE": request.title,
-                        "DESCRIPTION": request.description, "TICKETTYPE": ticket_type,
-                        "TICKETCATEGORY": ticket_category, "ISSUETYPE": issue_type,
-                        "SUBISSUETYPE": sub_issue_type, "DUEDATETIME": request.due_date,
-                        "PRIORITY": priority, "STATUS": status, "RESOLUTION": resolution,
-                        "TECHNICIANEMAIL": technician_email, "TECHNICIAN_ID": technician_id or "",
-                        "USEREMAIL": request.user_email or "",
-                        "USERID": request.requester_name or "Anonymous",
-                        "PHONENUMBER": request.phone_number or "",
-                        "CREATED_AT": _now_iso, "ASSIGNED_AT": _now_iso
-                    })
-                print(f"💾 Ticket {ticket_number} appended to local TICKETS.csv")
-        except Exception as e_csv:
-            print(f"Warning saving ticket to CSV: {e_csv}")
+        # Always save to local data files ONLY for CTTC
+        if ctx.organisation_id == "CTTC":
+            try:
+                import csv
+                csv_path = os.path.join(parent_dir, "data", "TICKETS.csv")
+                if os.path.exists(csv_path):
+                    with open(csv_path, "a", newline="", encoding="utf-8") as f_csv:
+                        _now_iso = datetime.now().isoformat()
+                        field_order = [
+                            "TICKETNUMBER", "TITLE", "DESCRIPTION", "TICKETTYPE", "TICKETCATEGORY",
+                            "ISSUETYPE", "SUBISSUETYPE", "DUEDATETIME", "PRIORITY", "STATUS", "RESOLUTION",
+                            "TECHNICIANEMAIL", "TECHNICIAN_ID", "USEREMAIL", "USERID", "PHONENUMBER",
+                            "TIME_SPENT", "CREATED_AT", "ASSIGNED_AT", "RESOLVED_AT", "CLOSED_AT", "TIME_SPENT_MINUTES"
+                        ]
+                        writer = csv.DictWriter(f_csv, fieldnames=field_order)
+                        writer.writerow({
+                            "TICKETNUMBER": ticket_number, "TITLE": request.title,
+                            "DESCRIPTION": request.description, "TICKETTYPE": ticket_type,
+                            "TICKETCATEGORY": ticket_category, "ISSUETYPE": issue_type,
+                            "SUBISSUETYPE": sub_issue_type, "DUEDATETIME": request.due_date,
+                            "PRIORITY": priority, "STATUS": status, "RESOLUTION": resolution,
+                            "TECHNICIANEMAIL": technician_email, "TECHNICIAN_ID": technician_id or "",
+                            "USEREMAIL": request.user_email or "",
+                            "USERID": request.requester_name or "Anonymous",
+                            "PHONENUMBER": request.phone_number or "",
+                            "CREATED_AT": _now_iso, "ASSIGNED_AT": _now_iso
+                        })
+                    print(f"💾 Ticket {ticket_number} appended to local TICKETS.csv")
+            except Exception as e_csv:
+                print(f"Warning saving ticket to CSV: {e_csv}")
 
+        safe_resolution = filter_resolution_for_role(resolution, ctx.role)
         return TicketResponse(
             ticket_number=ticket_number,
             status="created",
@@ -3334,7 +3369,7 @@ def create_ticket(request: TicketCreateRequest):
             description=request.description,
             due_date=request.due_date,
             priority=priority,
-            assigned_technician=assigned_technician_name or (technician_id or ""),
+            assigned_technician=assigned_technician_name or (technician_id or "Unassigned"),
             technician_email=technician_email,
             technician_id=technician_id,
             phone_number=request.phone_number,
@@ -3342,11 +3377,13 @@ def create_ticket(request: TicketCreateRequest):
             sub_issue_type=sub_issue_type,
             ticket_category=ticket_category,
             ticket_type=ticket_type,
-            resolution=resolution,
+            resolution=safe_resolution,
             extracted_metadata=result.get('extracted_metadata') or {},
-            similar_tickets=sanitize_similar_tickets(result.get('similar_tickets', []))
+            similar_tickets=sanitize_similar_tickets(result.get('similar_tickets', [])) if ctx.role != "user" else []
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"❌ Error creating ticket: {str(e)}")
         import traceback
@@ -3356,15 +3393,15 @@ def create_ticket(request: TicketCreateRequest):
 # --- TECHNICIAN ENDPOINTS ---
 
 @app.get("/technicians")
-def get_all_technicians():
-    """Get all available technicians from Snowflake database or local CSV fallback"""
+def get_all_technicians(ctx: TenantContext = Depends(require_staff)):
+    """Get all available technicians for the caller's organisation (staff only)."""
     try:
         results = []
         if snowflake_conn and snowflake_conn.is_connected():
             try:
                 query = f"""
                 SELECT TECHNICIAN_ID, NAME, EMAIL, ROLE, CURRENT_WORKLOAD, SPECIALIZATIONS
-                FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
+                FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA
                 ORDER BY NAME
                 """
                 results = snowflake_conn.execute_query(query)
@@ -3395,7 +3432,22 @@ def get_all_technicians():
                 })
             return technicians
 
-        # CSV fallback
+        if ctx.organisation_id != "CTTC":
+            techs_out = []
+            for (ident_id, r_org, r_role), assign in control_store.role_assignments.items():
+                if r_org == ctx.organisation_id and r_role.lower() == "technician" and assign.get("is_active", True):
+                    techs_out.append({
+                        "id": assign.get("role_entity_id") or assign.get("username"),
+                        "name": assign.get("full_name"),
+                        "username": assign.get("username"),
+                        "email": assign.get("email"),
+                        "role": assign.get("technician_role") or "Support Technician",
+                        "current_workload": 0,
+                        "specializations": "Incident Triage",
+                    })
+            return techs_out
+
+        # CSV fallback (CTTC only)
         import csv
         csv_path = os.path.join(parent_dir, "data", "CTTC_MOCK_TECHNICIAN_DATA.csv")
         technicians = []
@@ -3418,15 +3470,15 @@ def get_all_technicians():
         return []
 
 @app.get("/users")
-def get_all_users():
-    """Get all available users from Snowflake CTTC_MOCK_USER_DATA table or CSV fallback"""
+def get_all_users(ctx: TenantContext = Depends(require_staff)):
+    """Get all available users for the caller's organisation (staff only)."""
     try:
         results = []
         if snowflake_conn and snowflake_conn.is_connected():
             try:
                 query = f"""
                 SELECT USER_ID, NAME, USER_EMAIL, USER_PHONENUMBER
-                FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_USER_DATA
+                FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_USER_DATA
                 ORDER BY NAME
                 """
                 results = snowflake_conn.execute_query(query)
@@ -3447,7 +3499,21 @@ def get_all_users():
                 })
             return users
 
-        # CSV fallback
+        if ctx.organisation_id != "CTTC":
+            users_out = []
+            for (_, r_org, r_role), assign in control_store.role_assignments.items():
+                if r_org == ctx.organisation_id and r_role.lower() == "user" and assign.get("is_active", True):
+                    users_out.append({
+                        "id": assign.get("role_entity_id") or assign.get("username"),
+                        "name": assign.get("full_name"),
+                        "username": assign.get("username"),
+                        "email": assign.get("email"),
+                        "phone": assign.get("phone_number", ""),
+                        "role": "user",
+                    })
+            return users_out
+
+        # CSV fallback (CTTC only)
         import csv
         csv_path = os.path.join(parent_dir, "data", "CTTC_MOCK_USER_DATA.csv")
         users = []
@@ -3469,50 +3535,48 @@ def get_all_users():
         return []
 
 @app.get("/debug/tickets/{technician_id}")
-def debug_technician_tickets(technician_id: str):
-    """Debug endpoint to check tickets for a technician"""
+def debug_technician_tickets(technician_id: str, ctx: TenantContext = Depends(_require_admin_ctx)):
+    """Debug endpoint to check tickets for a technician (admin-only)."""
     try:
         if not snowflake_conn:
             raise HTTPException(status_code=503, detail="Database connection unavailable")
 
-        # First, get all technician IDs to see what's available
+        # First, get all technician IDs to see what's available inside caller's schema
         all_tech_query = f"""
         SELECT DISTINCT TECHNICIAN_ID
-        FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+        FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
         WHERE TECHNICIAN_ID IS NOT NULL AND TECHNICIAN_ID != ''
         ORDER BY TECHNICIAN_ID
         """
 
         all_techs = snowflake_conn.execute_query(all_tech_query)
 
-        # Then try to get tickets for the specific technician
+        # Then try to get tickets for the specific technician inside caller's schema
         query = f"""
         SELECT TITLE, TECHNICIAN_ID
-        FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+        FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
         WHERE TECHNICIAN_ID = %s
         LIMIT 5
         """
 
         tickets = snowflake_conn.execute_query(query, (technician_id,))
 
-        # Also try without parameter binding to see if that works
         direct_query = f"""
         SELECT TITLE, TECHNICIAN_ID
-        FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
-        WHERE TECHNICIAN_ID = '{technician_id}'
+        FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
+        WHERE TECHNICIAN_ID = %s
         LIMIT 5
         """
 
-        direct_tickets = snowflake_conn.execute_query(direct_query)
+        direct_tickets = snowflake_conn.execute_query(direct_query, (technician_id,))
 
-        # Try a simple count query
         count_query = f"""
         SELECT COUNT(*) as count
-        FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
-        WHERE TECHNICIAN_ID = '{technician_id}'
+        FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
+        WHERE TECHNICIAN_ID = %s
         """
 
-        count_result = snowflake_conn.execute_query(count_query)
+        count_result = snowflake_conn.execute_query(count_query, (technician_id,))
 
         return {
             "technician_id": technician_id,
@@ -3559,8 +3623,8 @@ def detailed_health_check():
         }
 
 @app.get("/debug/table-structure")
-def get_table_structure():
-    """Debug endpoint to check table structure"""
+def get_table_structure(ctx: TenantContext = Depends(_require_admin_ctx)):
+    """Debug endpoint to check table structure (admin-only)."""
     try:
         if not snowflake_conn:
             return {"error": "Database connection not available"}
@@ -3596,8 +3660,10 @@ def get_table_structure():
 # --- WEBHOOK ENDPOINTS ---
 
 # Configuration for webhook security
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "your-webhook-secret-key")
-AUTOTASK_WEBHOOK_URL = os.getenv("AUTOTASK_WEBHOOK_URL", "https://your-autotask-instance.com/api/webhooks")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+if ENVIRONMENT == "production" and (not WEBHOOK_SECRET or WEBHOOK_SECRET == "your-webhook-secret-key"):
+    raise RuntimeError("Startup aborted: WEBHOOK_SECRET must be explicitly configured in production.")
+AUTOTASK_WEBHOOK_URL = os.getenv("AUTOTASK_WEBHOOK_URL", "")
 
 # --- EMAIL FORWARDING MODELS ---
 class EmailForwardingRequest(BaseModel):
@@ -3621,50 +3687,37 @@ class EmailProcessingResponse(BaseModel):
     errors: Optional[List[str]] = None
 
 def verify_webhook_signature(payload: bytes, signature: str, secret: str) -> bool:
-    """Verify webhook signature for security"""
-    if not signature:
-        return False
-
-    try:
-        # For testing purposes, allow test signatures
-        if signature in ['sha256=test-signature', 'test-signature']:
-            return True
-
-        # Autotask typically uses HMAC-SHA256
-        expected_signature = hmac.new(
-            secret.encode('utf-8'),
-            payload,
-            hashlib.sha256
-        ).hexdigest()
-
-        # Remove 'sha256=' prefix if present
-        if signature.startswith('sha256='):
-            signature = signature[7:]
-
-        return hmac.compare_digest(expected_signature, signature)
-    except Exception:
-        return False
+    """Verify mandatory webhook HMAC-SHA256 signature (zero test-signature bypasses)."""
+    return verify_hmac_signature(payload, signature, secret)
 
 @app.post("/webhooks/autotask/inbound", response_model=WebhookResponse)
 async def autotask_inbound_webhook(
     request: Request,
-    webhook_data: AutotaskWebhookRequest,
     x_autotask_signature: Optional[str] = Header(None, alias="X-Autotask-Signature")
 ):
     """
     Inbound webhook endpoint to receive ticket data from Autotask.
-
-    This endpoint receives ticket information from Autotask and processes it through
-    our AI agents for classification, assignment, and notification.
+    Enforces mandatory HMAC-SHA256 verification before payload parsing.
     """
     try:
-        # Get raw request body for signature verification
+        check_rate_limit("webhook", get_client_ip(request), max_requests=60, window_seconds=60)
         body = await request.body()
 
-        # Verify webhook signature (optional but recommended for production)
-        if WEBHOOK_SECRET and x_autotask_signature:
-            if not verify_webhook_signature(body, x_autotask_signature, WEBHOOK_SECRET):
-                raise HTTPException(status_code=401, detail="Invalid webhook signature")
+        effective_secret = WEBHOOK_SECRET or control_store.get_webhook_secret("CTTC")
+        if WEBHOOK_HMAC_REQUIRED:
+            if not effective_secret or not x_autotask_signature or not verify_webhook_signature(body, x_autotask_signature, effective_secret):
+                audit_logger.record(
+                    action="WEBHOOK_HMAC_FAILED",
+                    outcome="REJECTED",
+                    target="/webhooks/autotask/inbound",
+                    ip_address=get_client_ip(request),
+                )
+                raise HTTPException(status_code=401, detail="Invalid or missing webhook signature")
+
+        try:
+            webhook_data = AutotaskWebhookRequest(**json.loads(body.decode("utf-8")))
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid webhook payload: {exc}") from exc
 
         print(f"🔗 Received Autotask webhook for ticket: {webhook_data.title}")
 
@@ -3788,7 +3841,7 @@ async def send_assignment_to_autotask(ticket_id: str, assignment_result: Dict, f
         return False
 
 @app.post("/webhooks/autotask/assignment", response_model=WebhookResponse)
-async def send_assignment_webhook(assignment_data: AutotaskAssignmentWebhook):
+async def send_assignment_webhook(assignment_data: AutotaskAssignmentWebhook, ctx: TenantContext = Depends(require_staff)):
     """
     Manual endpoint to send assignment data to Autotask.
     This can be used for testing or manual assignment updates.
@@ -3826,7 +3879,7 @@ async def send_assignment_webhook(assignment_data: AutotaskAssignmentWebhook):
         )
 
 @app.post("/webhooks/autotask/notification", response_model=WebhookResponse)
-async def send_notification_webhook(notification_data: AutotaskNotificationWebhook):
+async def send_notification_webhook(notification_data: AutotaskNotificationWebhook, ctx: TenantContext = Depends(require_staff)):
     """
     Send notification data to Autotask.
     This endpoint can be used to notify Autotask about email notifications sent to customers/technicians.
@@ -3888,7 +3941,7 @@ async def send_notification_webhook(notification_data: AutotaskNotificationWebho
 
 
 @app.get("/webhooks/status")
-def webhook_status():
+def webhook_status(ctx: TenantContext = Depends(_require_admin_ctx)):
     """
     Get webhook configuration status and test connectivity
     """
@@ -3940,7 +3993,7 @@ def webhook_status():
 
 
 @app.get("/email/status")
-def get_email_processing_status():
+def get_email_processing_status(ctx: TenantContext = Depends(_require_admin_ctx)):
     """
     Get the current status of email processing system (webhook-based).
     """
@@ -4026,7 +4079,7 @@ async def process_email_through_intake(email_data: Dict) -> Optional[Dict]:
 
 
 @app.get("/webhooks/gmail/test")
-async def test_gmail_webhook():
+async def test_gmail_webhook(ctx: TenantContext = Depends(_require_admin_ctx)):
     """Test endpoint to verify webhook is working"""
     return {
         "status": "success",
@@ -4045,7 +4098,7 @@ async def test_gmail_webhook():
     }
 
 @app.get("/gmail/status")
-async def get_gmail_status():
+async def get_gmail_status(ctx: TenantContext = Depends(_require_admin_ctx)):
     """Get Gmail integration status"""
     try:
         return {
@@ -4065,7 +4118,7 @@ async def get_gmail_status():
 # Gmail OAuth endpoints removed - using direct IMAP integration instead
 
 @app.get("/webhooks/gmail/simple")
-async def gmail_webhook_info():
+async def gmail_webhook_info(ctx: TenantContext = Depends(_require_admin_ctx)):
     """GET endpoint for Gmail webhook - provides usage information"""
     return {
         "message": "Gmail Webhook Endpoint",
@@ -4083,7 +4136,7 @@ async def gmail_webhook_info():
     }
 
 @app.get("/gmail/status")
-async def gmail_monitoring_status():
+async def gmail_monitoring_status(ctx: TenantContext = Depends(_require_admin_ctx)):
     """Get the status of Gmail monitoring service"""
     global gmail_monitor
     
@@ -4106,24 +4159,30 @@ async def gmail_monitoring_status():
     }
 
 @app.post("/webhooks/gmail/simple")
-async def simple_gmail_webhook(request: Request):
+async def simple_gmail_webhook(
+    request: Request,
+    x_autotask_signature: Optional[str] = Header(None, alias="X-Autotask-Signature"),
+):
     """
-    Simple webhook endpoint for Gmail integration using token.json
-    Receives email data and processes through intake workflow
+    Webhook endpoint for Gmail integration. Enforces mandatory HMAC verification.
     """
     try:
-        # Get the email data
+        check_rate_limit("webhook_gmail", get_client_ip(request), max_requests=60, window_seconds=60)
         body = await request.body()
-        
-        # Debug logging
-        print(f"\n📧 Gmail webhook received request:")
-        print(f"   Content-Type: {request.headers.get('content-type', 'Not specified')}")
-        print(f"   Body length: {len(body)} bytes")
-        print(f"   Raw body: {body[:200]}...")  # First 200 bytes for debugging
-        
+
+        effective_secret = WEBHOOK_SECRET or control_store.get_webhook_secret("CTTC")
+        if WEBHOOK_HMAC_REQUIRED:
+            if not effective_secret or not x_autotask_signature or not verify_webhook_signature(body, x_autotask_signature, effective_secret):
+                audit_logger.record(
+                    action="GMAIL_WEBHOOK_HMAC_FAILED",
+                    outcome="REJECTED",
+                    target="/webhooks/gmail/simple",
+                    ip_address=get_client_ip(request),
+                )
+                raise HTTPException(status_code=401, detail="Invalid or missing webhook signature")
+
         # Handle empty body
         if not body:
-            print("⚠️ Empty request body received")
             return {
                 "status": "error", 
                 "message": "Empty request body - no email data provided"
@@ -4190,6 +4249,8 @@ async def simple_gmail_webhook(request: Request):
                 "email_data": email_data
             }
 
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"❌ Error processing simple Gmail webhook: {e}")
         return {
@@ -4274,15 +4335,15 @@ ADMIN_TECHNICIANS_STORE = [
 ]
 
 @app.get("/admin/users")
-async def get_admin_users(role: Optional[str] = None):
+async def get_admin_users(role: Optional[str] = None, ctx: TenantContext = Depends(_require_admin_ctx)):
     """Retrieve users directly from Snowflake SF_DATABASE.SF_SCHEMA (CTTC_MOCK_USER_DATA / ADMIN_USERS) with live ticket mappings"""
     db_users = []
     
-    # If explicitly asking for admin role, query ADMIN_USERS first
+    # If explicitly asking for admin role, query ADMIN_USERS inside caller's schema
     if role and role.lower() == "admin":
         if snowflake_conn and snowflake_conn.is_connected():
             try:
-                sf_admins = snowflake_conn.execute_query(f"SELECT * FROM {SF_DATABASE}.{SF_SCHEMA}.ADMIN_USERS")
+                sf_admins = snowflake_conn.execute_query(f"SELECT * FROM {SF_DATABASE}.{ctx.schema}.ADMIN_USERS")
                 if sf_admins:
                     for row in sf_admins:
                         a_id = row.get("ADMIN_ID") or row.get("USERNAME") or ""
@@ -4313,10 +4374,10 @@ async def get_admin_users(role: Optional[str] = None):
             except Exception as e:
                 logger.error(f"Error querying {SF_DATABASE}.{SF_SCHEMA}.ADMIN_USERS: {e}")
 
-    # 1. Direct query from Snowflake SF_DATABASE.SF_SCHEMA.CTTC_MOCK_USER_DATA
+    # 1. Direct query from Snowflake caller's org schema
     if not db_users and snowflake_conn and snowflake_conn.is_connected():
         try:
-            sf_users = snowflake_conn.execute_query(f"SELECT * FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_USER_DATA")
+            sf_users = snowflake_conn.execute_query(f"SELECT * FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_USER_DATA")
             if sf_users:
                 for row in sf_users:
                     u_id = row.get("USER_ID") or row.get("ID") or ""
@@ -4345,19 +4406,49 @@ async def get_admin_users(role: Optional[str] = None):
         except Exception as e:
             logger.error(f"Error querying {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_USER_DATA: {e}")
 
-    # Fallback to ADMIN_USERS_STORE if Snowflake returned empty
+    # Fallback: CTTC may use legacy ADMIN_USERS_STORE; other orgs strictly read their own ControlSessionStore members
     if not db_users:
-        db_users = [dict(u) for u in ADMIN_USERS_STORE]
+        if ctx.organisation_id == "CTTC":
+            db_users = [dict(u) for u in ADMIN_USERS_STORE]
+        else:
+            seen_keys = set()
+            for (ident_id, r_org, r_role), assign in control_store.role_assignments.items():
+                if r_org != ctx.organisation_id or not assign.get("is_active", True):
+                    continue
+                ident = control_store.identities.get(ident_id)
+                mem = control_store.memberships.get((ident_id, r_org))
+                if not ident or not ident.get("is_active", True) or not mem or mem.get("membership_status") != "ACTIVE":
+                    continue
+                if role and r_role.lower() != role.lower():
+                    continue
+                if (ident_id, r_role) in seen_keys:
+                    continue
+                seen_keys.add((ident_id, r_role))
+                db_users.append({
+                    "user_id": assign.get("role_entity_id") or assign.get("username"),
+                    "username": assign.get("username"),
+                    "email": assign.get("email"),
+                    "full_name": assign.get("full_name"),
+                    "department": "Operations",
+                    "phone_number": assign.get("phone_number", ""),
+                    "role": r_role.lower(),
+                    "status": "ACTIVE",
+                    "created_at": "",
+                    "total_tickets": 0,
+                    "active_tickets": 0,
+                    "resolved_tickets": 0,
+                    "last_ticket_date": None,
+                })
 
-    # Fetch live ticket counts from SF_DATABASE.SF_SCHEMA.TICKETS
+    # Fetch live ticket counts strictly within caller's schema
     all_tickets = []
     if snowflake_conn and snowflake_conn.is_connected():
         try:
-            all_tickets = snowflake_conn.execute_query(f"SELECT TICKETNUMBER, USEREMAIL, USER_ID, STATUS, CREATED_AT FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER IS NOT NULL") or []
+            all_tickets = snowflake_conn.execute_query(f"SELECT TICKETNUMBER, USEREMAIL, USER_ID, STATUS, CREATED_AT FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER IS NOT NULL") or []
         except Exception as e:
             logger.warning(f"Could not load tickets for user mapping: {e}")
 
-    if not all_tickets:
+    if not all_tickets and ctx.organisation_id == "CTTC":
         import csv
         csv_path = os.path.join(parent_dir, "data", "TICKETS.csv")
         if os.path.exists(csv_path):
@@ -4388,12 +4479,12 @@ async def get_admin_users(role: Optional[str] = None):
     return {"users": db_users, "total": len(db_users)}
 
 @app.get("/admin/admin-users")
-async def get_enterprise_admin_users():
+async def get_enterprise_admin_users(ctx: TenantContext = Depends(_require_admin_ctx)):
     """Retrieve all enterprise administrator accounts directly from Snowflake SF_DATABASE.SF_SCHEMA.ADMIN_USERS"""
     admin_users = []
     if snowflake_conn and snowflake_conn.is_connected():
         try:
-            sf_admins = snowflake_conn.execute_query(f"SELECT * FROM {SF_DATABASE}.{SF_SCHEMA}.ADMIN_USERS ORDER BY CREATED_AT ASC")
+            sf_admins = snowflake_conn.execute_query(f"SELECT * FROM {SF_DATABASE}.{ctx.schema}.ADMIN_USERS ORDER BY CREATED_AT ASC")
             if sf_admins:
                 for row in sf_admins:
                     admin_users.append({
@@ -4411,8 +4502,8 @@ async def get_enterprise_admin_users():
         except Exception as e:
             logger.error(f"Error querying {SF_DATABASE}.{SF_SCHEMA}.ADMIN_USERS: {e}")
 
-    # Fallback to local CSV if Snowflake query was empty
-    if not admin_users:
+    # Fallback strictly scoped by organisation (non-CTTC never reads CTTC CSV)
+    if not admin_users and ctx.organisation_id == "CTTC":
         import csv
         admin_csv_paths = [
             os.path.join(parent_dir, "snowflake_ontology_data", "ADMIN_USERS.csv"),
@@ -4443,7 +4534,7 @@ async def get_enterprise_admin_users():
     return {"admin_users": admin_users, "total": len(admin_users)}
 
 @app.post("/admin/admin-users")
-async def create_enterprise_admin_user(admin_data: dict):
+async def create_enterprise_admin_user(admin_data: dict, ctx: TenantContext = Depends(_require_admin_ctx)):
     """Add a new administrator into Snowflake SF_DATABASE.SF_SCHEMA.ADMIN_USERS"""
     username = admin_data.get("username", "").strip()
     email = admin_data.get("email", "").strip()
@@ -4457,7 +4548,10 @@ async def create_enterprise_admin_user(admin_data: dict):
     dept = admin_data.get("department", "IT Operations").strip()
     phone = admin_data.get("phone_number", "+1-555-0100").strip()
     status_val = admin_data.get("status", "ACTIVE").strip()
-    pwd = admin_data.get("password", "admin123").strip()
+    raw_pwd = (admin_data.get("password") or "").strip()
+    if not raw_pwd:
+        raise HTTPException(status_code=400, detail="Password is required")
+    pwd_hash = hash_password(raw_pwd)
 
     new_admin = {
         "admin_id": admin_id,
@@ -4472,41 +4566,64 @@ async def create_enterprise_admin_user(admin_data: dict):
         "created_at": datetime.now().isoformat()
     }
 
-    if snowflake_conn and snowflake_conn.is_connected():
+    snowflake_persisted = False
+    snowflake_err = ""
+    if snowflake_conn and snowflake_conn.is_connected() and getattr(snowflake_conn, "conn", None):
         try:
             ins_sql = f"""
-                MERGE INTO {SF_DATABASE}.{SF_SCHEMA}.ADMIN_USERS t
+                MERGE INTO {SF_DATABASE}.{ctx.schema}.ADMIN_USERS t
                 USING (SELECT %s AS ADMIN_ID, %s AS USERNAME, %s AS EMAIL, %s AS FULL_NAME, %s AS ROLE, %s AS PERMISSIONS_SCOPE, %s AS DEPARTMENT, %s AS PHONE_NUMBER, %s AS STATUS, %s AS PASSWORD_HASH) s
                 ON t.ADMIN_ID = s.ADMIN_ID OR t.USERNAME = s.USERNAME
                 WHEN MATCHED THEN
                     UPDATE SET EMAIL = s.EMAIL, FULL_NAME = s.FULL_NAME, ROLE = s.ROLE, PERMISSIONS_SCOPE = s.PERMISSIONS_SCOPE, DEPARTMENT = s.DEPARTMENT, PHONE_NUMBER = s.PHONE_NUMBER, STATUS = s.STATUS, PASSWORD_HASH = s.PASSWORD_HASH
                 WHEN NOT MATCHED THEN
-                    INSERT (ADMIN_ID, USERNAME, EMAIL, FULL_NAME, ROLE, PERMISSIONS_SCOPE, DEPARTMENT, PHONE_NUMBER, STATUS, PASSWORD_HASH)
-                    VALUES (s.ADMIN_ID, s.USERNAME, s.EMAIL, s.FULL_NAME, s.ROLE, s.PERMISSIONS_SCOPE, s.DEPARTMENT, s.PHONE_NUMBER, s.STATUS, s.PASSWORD_HASH)
+                    INSERT (ADMIN_ID, ORGANISATION_ID, USERNAME, EMAIL, FULL_NAME, ROLE, PERMISSIONS_SCOPE, DEPARTMENT, PHONE_NUMBER, STATUS, PASSWORD_HASH)
+                    VALUES (s.ADMIN_ID, %s, s.USERNAME, s.EMAIL, s.FULL_NAME, s.ROLE, s.PERMISSIONS_SCOPE, s.DEPARTMENT, s.PHONE_NUMBER, s.STATUS, s.PASSWORD_HASH)
             """
-            snowflake_conn.execute_query(ins_sql, (
-                admin_id, username, email, full_name, role, permissions, dept, phone, status_val, pwd
-            ))
+            with snowflake_conn.conn.cursor() as cur:
+                cur.execute(ins_sql, (
+                    admin_id, username, email, full_name, role, permissions, dept, phone, status_val, pwd_hash, ctx.organisation_id
+                ))
+            snowflake_persisted = True
         except Exception as e:
+            snowflake_err = str(e)
             logger.error(f"Error persisting admin to Snowflake: {e}")
+    else:
+        snowflake_err = "Snowflake connection unavailable"
 
-    DEMO_USERS[username] = {
-        "username": username,
-        "password": pwd,
-        "role": "admin",
-        "email": email,
-        "full_name": full_name,
-        "permissions_scope": permissions,
-        "admin_id": admin_id
+    control_store.register_account(
+        organisation_id=ctx.organisation_id,
+        username=username,
+        email=email,
+        full_name=full_name,
+        role="admin",
+        password_or_hash=pwd_hash,
+        role_entity_id=admin_id,
+        phone_number=phone,
+        permissions_scope=permissions,
+        is_active=(status_val.upper() == "ACTIVE"),
+    )
+    audit_logger.record(
+        action="ADMIN_USER_CREATED",
+        outcome="SUCCESS",
+        organisation_id=ctx.organisation_id,
+        identity_id=ctx.identity_id,
+        role=ctx.role,
+        target=username,
+    )
+    return {
+        "status": "success",
+        "message": "Administrator created successfully" if snowflake_persisted else f"Administrator created in active session (Snowflake not updated: {snowflake_err})",
+        "snowflake_persisted": snowflake_persisted,
+        "admin_user": new_admin,
     }
-    return {"status": "success", "message": "Administrator created successfully", "admin_user": new_admin}
 
 @app.delete("/admin/admin-users/{admin_id}")
-async def delete_enterprise_admin_user(admin_id: str):
+async def delete_enterprise_admin_user(admin_id: str, ctx: TenantContext = Depends(_require_admin_ctx)):
     """Remove/deactivate an administrator from Snowflake SF_DATABASE.SF_SCHEMA.ADMIN_USERS"""
     if snowflake_conn and snowflake_conn.is_connected():
         try:
-            del_sql = f"DELETE FROM {SF_DATABASE}.{SF_SCHEMA}.ADMIN_USERS WHERE ADMIN_ID = %s OR USERNAME = %s"
+            del_sql = f"DELETE FROM {SF_DATABASE}.{ctx.schema}.ADMIN_USERS WHERE ADMIN_ID = %s OR USERNAME = %s"
             snowflake_conn.execute_query(del_sql, (admin_id, admin_id))
         except Exception as e:
             logger.error(f"Error removing admin from Snowflake: {e}")
@@ -4517,7 +4634,7 @@ async def delete_enterprise_admin_user(admin_id: str):
     return {"status": "success", "message": f"Administrator {admin_id} removed successfully"}
 
 @app.post("/admin/users")
-async def create_admin_user(user_data: dict):
+async def create_admin_user(user_data: dict, ctx: TenantContext = Depends(_require_admin_ctx)):
     """Add a new user into Snowflake SF_DATABASE.SF_SCHEMA.CTTC_MOCK_USER_DATA and local store"""
     username = user_data.get("username", "").strip()
     if not username:
@@ -4535,41 +4652,62 @@ async def create_admin_user(user_data: dict):
         "created_at": datetime.now().isoformat()
     }
 
-    # Insert into Snowflake SF_DATABASE.SF_SCHEMA.CTTC_MOCK_USER_DATA if connected
+    raw_user_pwd = (user_data.get("password") or "").strip()
+    if not raw_user_pwd:
+        raise HTTPException(status_code=400, detail="Password is required")
+    user_pwd_hash = hash_password(raw_user_pwd)
+
+    # Insert into Snowflake caller's org schema CTTC_MOCK_USER_DATA if connected
+    snowflake_persisted = False
+    snowflake_err = ""
     if snowflake_conn and snowflake_conn.is_connected():
         try:
             ins_sql = f"""
-                INSERT INTO {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_USER_DATA (USER_ID, NAME, USER_EMAIL, USER_PHONENUMBER, PASSWORD)
-                VALUES (%s, %s, %s, %s, %s)
+                INSERT INTO {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_USER_DATA (USER_ID, ORGANISATION_ID, NAME, USER_EMAIL, USER_PHONENUMBER, PASSWORD_HASH)
+                VALUES (%s, %s, %s, %s, %s, %s)
             """
-            snowflake_conn.execute_query(ins_sql, (
-                new_user["username"],
-                new_user["full_name"],
-                new_user["email"],
-                new_user["phone_number"],
-                user_data.get("password", "password123")
-            ))
+            with snowflake_conn.conn.cursor() as cur:
+                cur.execute(ins_sql, (
+                    new_user["username"],
+                    ctx.organisation_id,
+                    new_user["full_name"],
+                    new_user["email"],
+                    new_user["phone_number"],
+                    user_pwd_hash
+                ))
+            snowflake_persisted = True
         except Exception as e:
+            snowflake_err = str(e)
             logger.warning(f"Could not persist user to Snowflake: {e}")
+    else:
+        snowflake_err = "Snowflake connection unavailable"
 
-    ADMIN_USERS_STORE.append(new_user)
-    DEMO_USERS[username] = {
-        "username": username,
-        "password": user_data.get("password", "password123"),
-        "role": new_user["role"],
-        "email": new_user["email"],
-        "full_name": new_user["full_name"],
-        "phone_number": new_user["phone_number"]
+    if ctx.organisation_id == "CTTC":
+        ADMIN_USERS_STORE.append(new_user)
+    control_store.register_account(
+        organisation_id=ctx.organisation_id,
+        username=username,
+        email=new_user["email"],
+        full_name=new_user["full_name"],
+        role=new_user["role"],
+        password_or_hash=user_pwd_hash,
+        role_entity_id=new_user["user_id"],
+        phone_number=new_user["phone_number"],
+    )
+    return {
+        "status": "success",
+        "message": "User created successfully" if snowflake_persisted else f"User created in active session (Snowflake not updated: {snowflake_err})",
+        "snowflake_persisted": snowflake_persisted,
+        "user": new_user,
     }
-    return {"status": "success", "message": "User created successfully", "user": new_user}
 
 @app.delete("/admin/users/{user_id}")
-async def delete_admin_user(user_id: str):
+async def delete_admin_user(user_id: str, ctx: TenantContext = Depends(_require_admin_ctx)):
     """Remove a user from Snowflake SF_DATABASE.SF_SCHEMA.CTTC_MOCK_USER_DATA and store"""
     global ADMIN_USERS_STORE
     if snowflake_conn and snowflake_conn.is_connected():
         try:
-            del_sql = f"DELETE FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_USER_DATA WHERE USER_ID = %s OR USER_EMAIL = %s"
+            del_sql = f"DELETE FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_USER_DATA WHERE USER_ID = %s OR USER_EMAIL = %s"
             snowflake_conn.execute_query(del_sql, (user_id, user_id))
         except Exception as e:
             logger.warning(f"Error removing user from Snowflake: {e}")
@@ -4580,14 +4718,14 @@ async def delete_admin_user(user_id: str):
     return {"status": "success", "message": f"User {user_id} removed successfully"}
 
 @app.get("/admin/technicians")
-async def get_admin_technicians():
+async def get_admin_technicians(ctx: TenantContext = Depends(_require_admin_ctx)):
     """Retrieve all technicians directly from Snowflake SF_DATABASE.SF_SCHEMA.CTTC_MOCK_TECHNICIAN_DATA with live workload and shift mapping"""
     db_techs = []
     
-    # 1. Query Snowflake SF_DATABASE.SF_SCHEMA.CTTC_MOCK_TECHNICIAN_DATA
+    # 1. Query Snowflake caller's tenant schema technician data
     if snowflake_conn and snowflake_conn.is_connected():
         try:
-            sf_techs = snowflake_conn.execute_query(f"SELECT * FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA")
+            sf_techs = snowflake_conn.execute_query(f"SELECT * FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA")
             if sf_techs:
                 for row in sf_techs:
                     t_id = row.get("TECHNICIAN_ID") or row.get("ID") or ""
@@ -4626,17 +4764,46 @@ async def get_admin_technicians():
             logger.error(f"Error querying {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA: {e}")
 
     if not db_techs:
-        db_techs = [dict(t) for t in ADMIN_TECHNICIANS_STORE]
+        if ctx.organisation_id == "CTTC":
+            db_techs = [dict(t) for t in ADMIN_TECHNICIANS_STORE]
+        else:
+            seen_t = set()
+            for (ident_id, r_org, r_role), assign in control_store.role_assignments.items():
+                if r_org != ctx.organisation_id or r_role.lower() != "technician" or not assign.get("is_active", True):
+                    continue
+                ident = control_store.identities.get(ident_id)
+                mem = control_store.memberships.get((ident_id, r_org))
+                if not ident or not ident.get("is_active", True) or not mem or mem.get("membership_status") != "ACTIVE":
+                    continue
+                if ident_id in seen_t:
+                    continue
+                seen_t.add(ident_id)
+                db_techs.append({
+                    "technician_id": assign.get("role_entity_id") or assign.get("username"),
+                    "username": assign.get("username"),
+                    "full_name": assign.get("full_name"),
+                    "email": assign.get("email"),
+                    "phone_number": assign.get("phone_number", ""),
+                    "technician_role": assign.get("technician_role") or "Support Technician",
+                    "primary_shift": "Morning (09:00 - 17:00)",
+                    "on_call_status": "Standby",
+                    "skill_sets": ["Incident Triage"],
+                    "experience_level": "Specialist",
+                    "status": "ACTIVE",
+                    "current_tickets_load": 0,
+                    "resolved_tickets_count": 0,
+                    "max_capacity": 10,
+                })
 
-    # Live ticket workload cross-referencing from SF_DATABASE.SF_SCHEMA.TICKETS
+    # Live ticket workload cross-referencing within caller's schema
     all_tickets = []
     if snowflake_conn and snowflake_conn.is_connected():
         try:
-            all_tickets = snowflake_conn.execute_query(f"SELECT TICKETNUMBER, TITLE, PRIORITY, CATEGORY, STATUS, TECHNICIAN_ID, ASSIGNED_TECHNICIAN FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER IS NOT NULL") or []
+            all_tickets = snowflake_conn.execute_query(f"SELECT TICKETNUMBER, TITLE, PRIORITY, CATEGORY, STATUS, TECHNICIAN_ID, ASSIGNED_TECHNICIAN FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER IS NOT NULL") or []
         except Exception as e:
             logger.warning(f"Could not load tickets for technician workload: {e}")
 
-    if not all_tickets:
+    if not all_tickets and ctx.organisation_id == "CTTC":
         import csv
         csv_path = os.path.join(parent_dir, "data", "TICKETS.csv")
         if os.path.exists(csv_path):
@@ -4674,18 +4841,24 @@ async def get_admin_technicians():
     return {"technicians": db_techs, "total": len(db_techs)}
 
 @app.post("/admin/technicians")
-async def create_admin_technician(tech_data: dict):
-    """Add a new technician into Snowflake SF_DATABASE.SF_SCHEMA.CTTC_MOCK_TECHNICIAN_DATA"""
+async def create_admin_technician(tech_data: dict, ctx: TenantContext = Depends(_require_admin_ctx)):
+    """Add a new technician into Snowflake SF_DATABASE.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA and CONTROL"""
     username = tech_data.get("username", "").strip()
     if not username:
         raise HTTPException(status_code=400, detail="Username is required")
-    
+
+    raw_tech_pwd = tech_data.get("password", "").strip()
+    if not raw_tech_pwd:
+        raise HTTPException(status_code=400, detail="Password is required")
+    tech_pwd_hash = hash_password(raw_tech_pwd)
+
     skills = tech_data.get("skill_sets", [])
     if isinstance(skills, str):
         skills = [s.strip() for s in skills.split(",") if s.strip()]
-        
+
+    tech_entity_id = username if ctx.organisation_id != "CTTC" else f"tech-{len(ADMIN_TECHNICIANS_STORE) + 1:03d}"
     new_tech = {
-        "technician_id": f"tech-{len(ADMIN_TECHNICIANS_STORE) + 1:03d}",
+        "technician_id": tech_entity_id,
         "username": username,
         "full_name": tech_data.get("full_name", username).strip(),
         "email": tech_data.get("email", f"{username}@example.com").strip(),
@@ -4700,10 +4873,11 @@ async def create_admin_technician(tech_data: dict):
         "max_capacity": int(tech_data.get("max_capacity", 10))
     }
 
-    # Insert into Snowflake SF_DATABASE.SF_SCHEMA.CTTC_MOCK_TECHNICIAN_DATA if connected
-    if snowflake_conn and snowflake_conn.is_connected():
+    # Insert into Snowflake caller schema CTTC_MOCK_TECHNICIAN_DATA (+ CONTROL directory) if connected
+    snowflake_persisted = False
+    snowflake_err = ""
+    if snowflake_conn and snowflake_conn.is_connected() and getattr(snowflake_conn, "conn", None):
         try:
-            # Parse shift
             shift_str = new_tech["primary_shift"]
             shift_start = "09:00"
             shift_end = "17:00"
@@ -4713,48 +4887,95 @@ async def create_admin_technician(tech_data: dict):
                     shift_start = parts[0].strip()
                     shift_end = parts[1].strip()
 
-            is_on_call = True if new_tech["on_call_status"].lower() == "active" else False
-            plain_password = tech_data.get("password", "").strip()
-
+            is_on_call = new_tech["on_call_status"].lower() == "active"
+            skills_joined = ", ".join(new_tech["skill_sets"])
             ins_sql = f"""
-                INSERT INTO {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA 
-                (TECHNICIAN_ID, NAME, EMAIL, ROLE, SPECIALIZATIONS, SHIFT_START, SHIFT_END, IS_ON_CALL, SKILLS, CURRENT_WORKLOAD, TECHNICIAN_PASSWORD)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 0, %s)
+                INSERT INTO {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA
+                (TECHNICIAN_ID, ORGANISATION_ID, NAME, EMAIL, ROLE, SPECIALIZATIONS, SHIFT, SHIFT_START, SHIFT_END, IS_ON_CALL, SKILLS, CURRENT_WORKLOAD, STATUS, PASSWORD_HASH)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, 'ACTIVE', %s)
             """
-            snowflake_conn.execute_query(ins_sql, (
-                new_tech["username"],
-                new_tech["full_name"],
-                new_tech["email"],
-                new_tech["technician_role"],
-                ", ".join(new_tech["skill_sets"]),
-                shift_start,
-                shift_end,
-                is_on_call,
-                ", ".join(new_tech["skill_sets"]),
-                plain_password
-            ))
+            with snowflake_conn.conn.cursor() as cur:
+                cur.execute(ins_sql, (
+                    new_tech["username"],
+                    ctx.organisation_id,
+                    new_tech["full_name"],
+                    new_tech["email"],
+                    new_tech["technician_role"],
+                    skills_joined,
+                    shift_str,
+                    shift_start,
+                    shift_end,
+                    is_on_call,
+                    skills_joined,
+                    tech_pwd_hash,
+                ))
+            snowflake_persisted = True
         except Exception as e:
+            snowflake_err = str(e)
             logger.warning(f"Could not persist technician to Snowflake: {e}")
+    else:
+        snowflake_err = "Snowflake connection unavailable"
 
-    ADMIN_TECHNICIANS_STORE.append(new_tech)
-    plain_password = tech_data.get("password", "").strip()
-    DEMO_USERS[username] = {
-        "username": username,
-        "password": plain_password,
-        "role": "technician",
-        "email": new_tech["email"],
-        "full_name": new_tech["full_name"],
-        "technician_role": new_tech["technician_role"]
+    if ctx.organisation_id == "CTTC":
+        ADMIN_TECHNICIANS_STORE.append(new_tech)
+
+    ident_id = control_store.register_account(
+        organisation_id=ctx.organisation_id,
+        username=username,
+        email=new_tech["email"],
+        full_name=new_tech["full_name"],
+        role="technician",
+        password_or_hash=tech_pwd_hash,
+        role_entity_id=new_tech["technician_id"],
+        phone_number=new_tech["phone_number"],
+        technician_role=new_tech["technician_role"],
+    )
+
+    # Also sync new technician identity to CONTROL schema when Snowflake is connected
+    if snowflake_persisted and getattr(snowflake_conn, "conn", None):
+        try:
+            with snowflake_conn.conn.cursor() as cur:
+                cur.execute(
+                    f"MERGE INTO {SF_DATABASE}.CONTROL.USER_IDENTITIES AS t "
+                    "USING (SELECT %s AS IDENTITY_ID, %s AS PRIMARY_LOGIN, %s AS PRIMARY_EMAIL, %s AS DISPLAY_NAME) AS s "
+                    "ON t.IDENTITY_ID = s.IDENTITY_ID "
+                    "WHEN NOT MATCHED THEN INSERT (IDENTITY_ID, PRIMARY_LOGIN, PRIMARY_EMAIL, DISPLAY_NAME, IS_ACTIVE) "
+                    "VALUES (s.IDENTITY_ID, s.PRIMARY_LOGIN, s.PRIMARY_EMAIL, s.DISPLAY_NAME, TRUE)",
+                    (ident_id, username, new_tech["email"], new_tech["full_name"]),
+                )
+                cur.execute(
+                    f"MERGE INTO {SF_DATABASE}.CONTROL.USER_ORGANISATION_MEMBERSHIPS AS t "
+                    "USING (SELECT %s AS MEMBERSHIP_ID, %s AS IDENTITY_ID, %s AS ORGANISATION_ID) AS s "
+                    "ON t.IDENTITY_ID = s.IDENTITY_ID AND t.ORGANISATION_ID = s.ORGANISATION_ID "
+                    "WHEN NOT MATCHED THEN INSERT (MEMBERSHIP_ID, IDENTITY_ID, ORGANISATION_ID, MEMBERSHIP_STATUS) "
+                    "VALUES (s.MEMBERSHIP_ID, s.IDENTITY_ID, s.ORGANISATION_ID, 'ACTIVE')",
+                    (f"mem-{ident_id}", ident_id, ctx.organisation_id),
+                )
+                cur.execute(
+                    f"MERGE INTO {SF_DATABASE}.CONTROL.USER_ROLE_ASSIGNMENTS AS t "
+                    "USING (SELECT %s AS ASSIGNMENT_ID, %s AS IDENTITY_ID, %s AS ORGANISATION_ID, 'technician' AS ROLE, %s AS ROLE_ENTITY_ID) AS s "
+                    "ON t.IDENTITY_ID = s.IDENTITY_ID AND t.ORGANISATION_ID = s.ORGANISATION_ID AND t.ROLE = s.ROLE "
+                    "WHEN NOT MATCHED THEN INSERT (ASSIGNMENT_ID, IDENTITY_ID, ORGANISATION_ID, ROLE, ROLE_ENTITY_ID, IS_ACTIVE) "
+                    "VALUES (s.ASSIGNMENT_ID, s.IDENTITY_ID, s.ORGANISATION_ID, s.ROLE, s.ROLE_ENTITY_ID, TRUE)",
+                    (f"role-{ident_id}", ident_id, ctx.organisation_id, new_tech["technician_id"]),
+                )
+        except Exception as ctrl_err:
+            logger.warning(f"Saved technician to {ctx.schema}, but CONTROL sync skipped/failed: {ctrl_err}")
+
+    return {
+        "status": "success",
+        "message": "Technician added successfully" if snowflake_persisted else f"Technician added in active session (Snowflake not updated: {snowflake_err})",
+        "snowflake_persisted": snowflake_persisted,
+        "technician": new_tech,
     }
-    return {"status": "success", "message": "Technician added successfully", "technician": new_tech}
 
 @app.delete("/admin/technicians/{tech_id}")
-async def delete_admin_technician(tech_id: str):
+async def delete_admin_technician(tech_id: str, ctx: TenantContext = Depends(_require_admin_ctx)):
     """Remove a technician from Snowflake SF_DATABASE.SF_SCHEMA.CTTC_MOCK_TECHNICIAN_DATA"""
     global ADMIN_TECHNICIANS_STORE
     if snowflake_conn and snowflake_conn.is_connected():
         try:
-            del_sql = f"DELETE FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA WHERE TECHNICIAN_ID = %s OR EMAIL = %s"
+            del_sql = f"DELETE FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA WHERE TECHNICIAN_ID = %s OR EMAIL = %s"
             snowflake_conn.execute_query(del_sql, (tech_id, tech_id))
         except Exception as e:
             logger.warning(f"Error removing technician from Snowflake: {e}")
@@ -4765,7 +4986,7 @@ async def delete_admin_technician(tech_id: str):
     return {"status": "success", "message": f"Technician {tech_id} removed successfully"}
 
 @app.put("/admin/technicians/{tech_id}/schedule-skills")
-async def update_technician_schedule_and_skills(tech_id: str, update_data: dict):
+async def update_technician_schedule_and_skills(tech_id: str, update_data: dict, ctx: TenantContext = Depends(_require_admin_ctx)):
     """Update technician working shift, on-call rotation, capacity, and skillsets in Snowflake"""
     target = None
     for t in ADMIN_TECHNICIANS_STORE:
@@ -4808,7 +5029,7 @@ async def update_technician_schedule_and_skills(tech_id: str, update_data: dict)
             is_on_call = True if target["on_call_status"].lower() == "active" else False
 
             upd_sql = f"""
-                UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA
+                UPDATE {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA
                 SET SHIFT_START = %s, SHIFT_END = %s, IS_ON_CALL = %s, SPECIALIZATIONS = %s, SKILLS = %s
                 WHERE TECHNICIAN_ID = %s
             """
@@ -4826,10 +5047,10 @@ async def update_technician_schedule_and_skills(tech_id: str, update_data: dict)
     return {"status": "success", "message": "Technician schedule and skills updated", "technician": target}
 
 @app.get("/admin/reports/master-tickets")
-async def get_admin_master_tickets_report():
-    """Master tickets report querying directly from Snowflake SF_DATABASE.SF_SCHEMA.TICKETS and CTTC_MOCK_CLOSED_TICKETS"""
+async def get_admin_master_tickets_report(ctx: TenantContext = Depends(_require_admin_ctx)):
+    """Master tickets report querying directly from caller's Snowflake schema."""
     try:
-        results = get_all_tickets_realtime()
+        results = [t for t in get_all_tickets_realtime(ctx.organisation_id, ctx.schema) if ticket_belongs_to_org(t, ctx)]
 
         # Format tickets for master report
         formatted_tickets = []
@@ -4862,10 +5083,14 @@ async def get_admin_master_tickets_report():
         return {"total_tickets": 0, "resolved_count": 0, "active_count": 0, "resolution_rate": 100, "tickets": []}
 
 @app.get("/admin/reports/wider-mttr")
-async def get_admin_wider_mttr_report():
+async def get_admin_wider_mttr_report(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    ctx: TenantContext = Depends(_require_admin_ctx),
+):
     """Wider Executive MTTR and SLA Analytics across departments, shifts, categories, and technicians"""
 
-    all_tickets = get_all_tickets_realtime()
+    all_tickets = [t for t in get_all_tickets_realtime(ctx.organisation_id, ctx.schema) if ticket_belongs_to_org(t, ctx)]
     resolved_statuses = {"resolved", "completed", "closed"}
 
     # SLA targets per priority (hours)
@@ -4989,7 +5214,7 @@ async def get_admin_wider_mttr_report():
         try:
             rows = snowflake_conn.execute_query(
                 f"SELECT TECHNICIAN_ID, NAME, EMAIL, ROLE, SKILLS, SPECIALIZATIONS, SHIFT_START, SHIFT_END "
-                f"FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA"
+                f"FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA"
             )
             for r in (rows or []):
                 t_id   = str(r.get("TECHNICIAN_ID") or "").strip()
@@ -5008,7 +5233,7 @@ async def get_admin_wider_mttr_report():
         except Exception as e:
             logger.warning(f"Could not load technicians from Snowflake for MTTR: {e}")
 
-    if not tech_list:
+    if not tech_list and ctx.organisation_id == "CTTC":
         for t in ADMIN_TECHNICIANS_STORE:
             raw_shift = t.get("primary_shift", "")
             shift_str = raw_shift.split("(")[-1].replace(")", "").strip() if "(" in raw_shift else raw_shift
@@ -5146,11 +5371,18 @@ async def get_admin_wider_mttr_report():
         })
     by_category_out.sort(key=lambda x: x["tickets"], reverse=True)
 
+    resolved_ever_stats = compute_resolved_ever_analytics(all_tickets, start_date=start_date, end_date=end_date)
+
     return {
         "global_mttr_hours":    global_mttr,
         "target_mttr_hours":    8.0,
         "sla_compliance_rate":  min(sla_compliance, 99.9) if sla_compliance is not None else None,
         "total_audited_tickets": total_audited,
+        "resolved_ever_all_time": resolved_ever_stats["resolved_ever_all_time"],
+        "resolved_ever_selected_period": resolved_ever_stats["resolved_ever_selected_period"],
+        "resolved_ever_rate": resolved_ever_stats["resolution_rate"],
+        "resolutions_over_time": resolved_ever_stats["resolutions_over_time"],
+        "unverified_closed_count": resolved_ever_stats["unverified_closed_count"],
         "by_priority": by_priority_out,
         "by_shift":    by_shift_out,
         "by_category": by_category_out,
@@ -5200,7 +5432,10 @@ def _ont_truck_roll_where_clause(filters: dict):
 
 
 @app.get("/admin/reports/ont-truck-roll/kpi-summary")
-async def get_ont_truck_roll_kpi_summary(current_user: dict = Depends(require_admin)):
+async def get_ont_truck_roll_kpi_summary(
+    current_user: dict = Depends(require_admin),
+    _feat: TenantContext = Depends(require_org_feature("ont_truck_roll")),
+):
     """Headline KPI cards for the Executive Overview tab."""
     try:
         if not (snowflake_conn and snowflake_conn.is_connected()):
@@ -5255,7 +5490,10 @@ async def get_ont_truck_roll_kpi_summary(current_user: dict = Depends(require_ad
 
 
 @app.get("/admin/reports/ont-truck-roll/solution-breakdown")
-async def get_ont_truck_roll_solution_breakdown(current_user: dict = Depends(require_admin)):
+async def get_ont_truck_roll_solution_breakdown(
+    current_user: dict = Depends(require_admin),
+    _feat: TenantContext = Depends(require_org_feature("ont_truck_roll")),
+):
     try:
         if not (snowflake_conn and snowflake_conn.is_connected()):
             raise HTTPException(status_code=503, detail="Snowflake connection unavailable")
@@ -5271,7 +5509,10 @@ async def get_ont_truck_roll_solution_breakdown(current_user: dict = Depends(req
 
 
 @app.get("/admin/reports/ont-truck-roll/monthly-trend")
-async def get_ont_truck_roll_monthly_trend(current_user: dict = Depends(require_admin)):
+async def get_ont_truck_roll_monthly_trend(
+    current_user: dict = Depends(require_admin),
+    _feat: TenantContext = Depends(require_org_feature("ont_truck_roll")),
+):
     try:
         if not (snowflake_conn and snowflake_conn.is_connected()):
             raise HTTPException(status_code=503, detail="Snowflake connection unavailable")
@@ -5287,7 +5528,10 @@ async def get_ont_truck_roll_monthly_trend(current_user: dict = Depends(require_
 
 
 @app.get("/admin/reports/ont-truck-roll/service-areas")
-async def get_ont_truck_roll_service_areas(current_user: dict = Depends(require_admin)):
+async def get_ont_truck_roll_service_areas(
+    current_user: dict = Depends(require_admin),
+    _feat: TenantContext = Depends(require_org_feature("ont_truck_roll")),
+):
     try:
         if not (snowflake_conn and snowflake_conn.is_connected()):
             raise HTTPException(status_code=503, detail="Snowflake connection unavailable")
@@ -5303,7 +5547,10 @@ async def get_ont_truck_roll_service_areas(current_user: dict = Depends(require_
 
 
 @app.get("/admin/reports/ont-truck-roll/technicians")
-async def get_ont_truck_roll_technicians(current_user: dict = Depends(require_admin)):
+async def get_ont_truck_roll_technicians(
+    current_user: dict = Depends(require_admin),
+    _feat: TenantContext = Depends(require_org_feature("ont_truck_roll")),
+):
     try:
         if not (snowflake_conn and snowflake_conn.is_connected()):
             raise HTTPException(status_code=503, detail="Snowflake connection unavailable")
@@ -5322,7 +5569,8 @@ async def get_ont_truck_roll_technicians(current_user: dict = Depends(require_ad
 async def get_ont_truck_roll_addresses(
     min_count: int = Query(1, ge=1),
     limit: int = Query(500, le=2038),
-    current_user: dict = Depends(require_admin)
+    current_user: dict = Depends(require_admin),
+    _feat: TenantContext = Depends(require_org_feature("ont_truck_roll")),
 ):
     try:
         if not (snowflake_conn and snowflake_conn.is_connected()):
@@ -5341,7 +5589,10 @@ async def get_ont_truck_roll_addresses(
 
 
 @app.get("/admin/reports/ont-truck-roll/data-quality")
-async def get_ont_truck_roll_data_quality(current_user: dict = Depends(require_admin)):
+async def get_ont_truck_roll_data_quality(
+    current_user: dict = Depends(require_admin),
+    _feat: TenantContext = Depends(require_org_feature("ont_truck_roll")),
+):
     try:
         if not (snowflake_conn and snowflake_conn.is_connected()):
             raise HTTPException(status_code=503, detail="Snowflake connection unavailable")
@@ -5377,7 +5628,10 @@ async def get_ont_truck_roll_data_quality(current_user: dict = Depends(require_a
 
 
 @app.get("/admin/reports/ont-truck-roll/weather-stats")
-async def get_ont_truck_roll_weather_stats(current_user: dict = Depends(require_admin)):
+async def get_ont_truck_roll_weather_stats(
+    current_user: dict = Depends(require_admin),
+    _feat: TenantContext = Depends(require_org_feature("ont_truck_roll")),
+):
     """Aggregate weather statistics, split by exact vs approximate location match."""
     try:
         if not (snowflake_conn and snowflake_conn.is_connected()):
@@ -5413,7 +5667,10 @@ async def get_ont_truck_roll_weather_stats(current_user: dict = Depends(require_
 
 
 @app.get("/admin/reports/ont-truck-roll/cortex-summaries")
-async def get_ont_truck_roll_cortex_summaries(current_user: dict = Depends(require_admin)):
+async def get_ont_truck_roll_cortex_summaries(
+    current_user: dict = Depends(require_admin),
+    _feat: TenantContext = Depends(require_org_feature("ont_truck_roll")),
+):
     """Latest generated summary of each type from ANALYTICS.CORTEX_SUMMARIES.
     Never calls Cortex directly here — only reads what generate_cortex_summaries.py
     already persisted."""
@@ -5448,7 +5705,8 @@ async def get_ont_truck_roll_records(
     weather_match_status: Optional[str] = None,
     location_match_type: Optional[str] = None,
     order_status: Optional[str] = None,
-    current_user: dict = Depends(require_admin)
+    current_user: dict = Depends(require_admin),
+    _feat: TenantContext = Depends(require_org_feature("ont_truck_roll")),
 ):
     """Paginated, filterable master truck-roll list — the 'Truck Roll Details' tab.
     Does not load all 3,040 rows unnecessarily: server-side LIMIT/OFFSET + filters."""
@@ -5487,7 +5745,8 @@ async def get_ont_truck_roll_records(
 @app.get("/admin/reports/ont-truck-roll/records/{ont_truck_roll_id}")
 async def get_ont_truck_roll_record_detail(
     ont_truck_roll_id: int,
-    current_user: dict = Depends(require_admin)
+    current_user: dict = Depends(require_admin),
+    _feat: TenantContext = Depends(require_org_feature("ont_truck_roll")),
 ):
     """Full detail for a single truck roll, for the drill-down view."""
     try:
@@ -5519,7 +5778,8 @@ async def export_ont_truck_roll_csv(
     weather_match_status: Optional[str] = None,
     location_match_type: Optional[str] = None,
     order_status: Optional[str] = None,
-    current_user: dict = Depends(require_admin)
+    current_user: dict = Depends(require_admin),
+    _feat: TenantContext = Depends(require_org_feature("ont_truck_roll")),
 ):
     """Server-side CSV export for the full filtered ONT Truck Roll dataset.
     Streams directly from Snowflake — never exposes credentials to the browser.
@@ -5582,6 +5842,44 @@ async def export_ont_truck_roll_csv(
     except Exception as e:
         logger.error(f"Error exporting ONT truck roll CSV: {e}")
         raise HTTPException(status_code=500, detail="Failed to export truck roll data")
+
+
+# ==================== SECURITY AUDIT & WEBSOCKET ENDPOINTS ====================
+
+@app.get("/admin/audit-logs")
+async def get_tenant_audit_logs(
+    limit: int = Query(100, ge=1, le=500),
+    ctx: TenantContext = Depends(_require_admin_ctx),
+):
+    """Return security audit events strictly scoped to the authenticated admin's organisation."""
+    return {
+        "organisation_id": ctx.organisation_id,
+        "events": audit_logger.list_events(ctx.organisation_id, limit=limit),
+    }
+
+
+@app.websocket("/ws")
+async def root_websocket(websocket: WebSocket):
+    """Authenticated root WebSocket endpoint enforcing JWT + TenantContext prior to accept()."""
+    ctx = await authenticate_websocket(websocket)
+    if ctx is None:
+        return
+    await websocket.accept()
+    try:
+        while True:
+            msg = await websocket.receive_text()
+            try:
+                control_store.build_context_for_identity(ctx.identity_id, ctx.organisation_id, ctx.role)
+            except Exception:
+                await websocket.close(code=1008, reason="Session revoked or inactive")
+                return
+            await websocket.send_json({
+                "status": "ok",
+                "organisation_id": ctx.organisation_id,
+                "echo": msg[:200],
+            })
+    except WebSocketDisconnect:
+        pass
 
 
 # ==================== STARTUP AND SHUTDOWN EVENTS ====================

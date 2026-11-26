@@ -1,14 +1,27 @@
-"""Chatbot API Router for Autotask integration without authentication requirement."""
+"""Chatbot API Router for Autotask integration with mandatory JWT + TenantContext auth."""
 
 import logging
 import os
 import json
-import jwt
 from datetime import datetime, timedelta
 from typing import List, Optional, Dict, Any
-from fastapi import APIRouter, HTTPException, status, Query, Depends, Request
+from fastapi import APIRouter, HTTPException, status, Query, Depends, Request, WebSocket, WebSocketDisconnect
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
+
+from src.security.guards import (
+    audit_logger,
+    authenticate_websocket,
+    check_rate_limit,
+    control_store,
+    get_tenant_context,
+    sanitize_ticket_for_context,
+    ticket_belongs_to_user,
+)
+from src.security.tenant_context import TenantContext
+from src.ai.context_authorizer import ContextAuthorizer
+from src.ai.prompt_guard import PromptGuard, PromptInjectionDetected
+from src.ai.output_validator import OutputValidator
 
 # Env-driven Snowflake database/schema (no hardcoded DB name in queries)
 try:
@@ -17,16 +30,15 @@ except ImportError:  # project root not on sys.path
     SF_DATABASE = os.getenv('SF_DATABASE') or os.getenv('SNOWFLAKE_DATABASE') or 'TEST_DB'
     SF_SCHEMA = os.getenv('SF_SCHEMA') or os.getenv('SNOWFLAKE_SCHEMA') or 'PUBLIC'
 
-# Same secret/algorithm the main app uses to sign tokens (backend/main.py) so that
-# a real logged-in technician can be identified here instead of always defaulting.
-JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "your-secret-key-change-in-production")
+# Shared secret synced from ControlSessionStore (never hardcoded fallback in prod)
+JWT_SECRET_KEY = control_store._secret_key
 JWT_ALGORITHM = "HS256"
 
 # Global variables to store connections (will be set by main app)
 snowflake_conn = None
 llm_service = None
 
-# In-memory conversation history keyed by session_id.
+# In-memory conversation history keyed by "(organisation_id:identity_id:session_id)".
 # Each entry is a single string in the form "USER: ..." / "BOT: ...".
 conversation_store: Dict[str, List[str]] = {}
 MAX_HISTORY_ENTRIES = 20
@@ -75,57 +87,39 @@ class TicketResponse(BaseModel):
     priority: Optional[str] = None
     assigned_technician: Optional[str] = None
 
-# Helper function to get current technician from main app's authentication
-async def get_current_technician_from_main_app(request: Request) -> str:
-    """Get the current technician ID from the main application's authentication.
+async def get_current_technician_from_main_app(
+    ctx: TenantContext = Depends(get_tenant_context),
+) -> str:
+    """Resolve authenticated principal identifier from verified TenantContext (no default T001 fallback)."""
+    return ctx.role_entity_id or ctx.username
 
-    Decodes the same JWT the main app issues on login and returns the real
-    technician ID (the token's "sub" claim). Falls back to a default technician
-    when no token is present or it fails to validate, since this router
-    intentionally also supports unauthenticated/demo access.
-    """
-    try:
-        # Get the Authorization header
-        auth_header = request.headers.get("Authorization") if request else None
-        if not auth_header or not auth_header.startswith("Bearer "):
-            # If no auth header, default to a test user
-            return "T001"  # Default technician for testing
 
-        # Extract and validate the token
-        token = auth_header.split(" ", 1)[1]
-        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
-        return payload.get("sub") or "T001"
+def _scoped_session_key(ctx: TenantContext, session_id: Optional[str]) -> str:
+    sid = (session_id or "default").strip()
+    return f"{ctx.organisation_id}:{ctx.identity_id}:{sid}"
 
-    except jwt.PyJWTError as e:
-        # Expected when the caller's token is missing/expired — we intentionally
-        # fall back to the default technician for anonymous/demo access.
-        logger.debug(f"Invalid chatbot auth token, using default technician: {e}")
-        return "T001"
-    except Exception as e:
-        logger.debug(f"Could not extract technician from auth: {e}")
-        return "T001"  # Default technician
 
 # ---------------------------------------------------------------------------
 # Conversation helpers (LLM-first routing)
 # ---------------------------------------------------------------------------
 
-def _get_conversation_history(session_id: str) -> List[str]:
-    """Return the recent conversational turns for a session."""
-    if not session_id:
+def _get_conversation_history(session_key: str) -> List[str]:
+    """Return the recent conversational turns for an authenticated tenant+identity session."""
+    if not session_key:
         return []
-    return conversation_store.get(session_id, [])[-10:]
+    return conversation_store.get(session_key, [])[-10:]
 
 
-def _append_to_history(session_id: str, user_message: str, bot_message: str):
-    """Record one user/bot exchange for a session."""
-    if not session_id:
+def _append_to_history(session_key: str, user_message: str, bot_message: str):
+    """Record one user/bot exchange for an authenticated tenant+identity session."""
+    if not session_key:
         return
-    history = conversation_store.setdefault(session_id, [])
+    history = conversation_store.setdefault(session_key, [])
     history.append(f"USER: {user_message}")
     history.append(f"BOT: {bot_message}")
     # Keep the store bounded
     if len(history) > MAX_HISTORY_ENTRIES:
-        conversation_store[session_id] = history[-MAX_HISTORY_ENTRIES:]
+        conversation_store[session_key] = history[-MAX_HISTORY_ENTRIES:]
 
 
 def _detect_intent(message: str) -> str:
@@ -156,19 +150,30 @@ def _detect_intent(message: str) -> str:
     return "general"
 
 
-def _fetch_my_tickets(current_user: str, limit: int = 5) -> List[Dict[str, Any]]:
-    """Fetch tickets assigned to the current user (raw DB rows)."""
+def _fetch_my_tickets(current_user: str, limit: int = 5, ctx: Optional[TenantContext] = None) -> List[Dict[str, Any]]:
+    """Fetch tickets assigned to / owned by the current user inside their tenant schema."""
     if not snowflake_conn:
         return []
+    target_schema = ctx.schema if ctx is not None else SF_SCHEMA
     try:
-        query = f"""
-            SELECT TICKETNUMBER, TITLE, DESCRIPTION, STATUS, PRIORITY
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
-            WHERE TECHNICIAN_ID = %s
-            ORDER BY TICKETNUMBER DESC
-            LIMIT {int(limit)}
-        """
-        results = snowflake_conn.execute_query(query, (current_user,))
+        if ctx is not None and ctx.role.lower() == "user":
+            query = f"""
+                SELECT TICKETNUMBER, TITLE, DESCRIPTION, STATUS, PRIORITY, USEREMAIL, USERID
+                FROM {SF_DATABASE}.{target_schema}.CTTC_MOCK_TICKETS
+                WHERE UPPER(USERID) = UPPER(%s) OR LOWER(USEREMAIL) = LOWER(%s)
+                ORDER BY TICKETNUMBER DESC
+                LIMIT {int(limit)}
+            """
+            results = snowflake_conn.execute_query(query, (current_user, ctx.email or current_user))
+        else:
+            query = f"""
+                SELECT TICKETNUMBER, TITLE, DESCRIPTION, STATUS, PRIORITY
+                FROM {SF_DATABASE}.{target_schema}.CTTC_MOCK_TICKETS
+                WHERE TECHNICIAN_ID = %s
+                ORDER BY TICKETNUMBER DESC
+                LIMIT {int(limit)}
+            """
+            results = snowflake_conn.execute_query(query, (current_user,))
         return [dict(row) for row in results]
     except Exception as e:
         logger.warning(f"Could not fetch my tickets for {current_user}: {e}")
@@ -195,27 +200,35 @@ def _semantic_search(
     exclude_ticket: Optional[str] = None,
     limit: int = 5,
     select_columns: str = "TICKETNUMBER, TITLE, DESCRIPTION, STATUS, PRIORITY, RESOLUTION",
+    ctx: Optional[TenantContext] = None,
 ) -> List[Dict[str, Any]]:
     """Similar-ticket search using Cortex embeddings (vector cosine similarity).
 
-    Falls back to a keyword (ILIKE) search if the vector functions are unavailable.
-    Returns a list of dict-like rows. Rows from the vector search include a
-    SIMILARITY_SCORE key; keyword-fallback rows don't (use default 0.3 downstream).
+    Injects pre-retrieval tenant, non-deleted, and subscriber-ownership filters in SQL
+    using bound parameters before ranking similarity.
     """
     if not snowflake_conn:
         return []
 
-    exclude_clause = ""
-    if exclude_ticket:
-        safe_ticket = exclude_ticket.replace("'", "''")
-        exclude_clause = f"AND TICKETNUMBER != '{safe_ticket}'"
+    where_clauses = [
+        "TITLE IS NOT NULL",
+        "DESCRIPTION IS NOT NULL",
+        "TRIM(TITLE) != ''",
+        "TRIM(DESCRIPTION) != ''",
+        "LENGTH(TRIM(TITLE || ' ' || DESCRIPTION)) > 10",
+        "COALESCE(IS_DELETED, FALSE) = FALSE",
+    ]
+    filter_params: List[Any] = []
 
-    base_where = f"""
-    WHERE TITLE IS NOT NULL AND DESCRIPTION IS NOT NULL
-      AND TRIM(TITLE) != '' AND TRIM(DESCRIPTION) != ''
-      AND LENGTH(TRIM(TITLE || ' ' || DESCRIPTION)) > 10
-      {exclude_clause}
-    """
+    if ctx is not None and ctx.role.lower() == "user":
+        where_clauses.append("(LOWER(USEREMAIL) = LOWER(%s) OR UPPER(USERID) = UPPER(%s))")
+        filter_params.extend([ctx.email or ctx.username, ctx.role_entity_id or ctx.username])
+
+    if exclude_ticket:
+        where_clauses.append("TICKETNUMBER != %s")
+        filter_params.append(exclude_ticket)
+
+    base_where = "WHERE " + " AND ".join(where_clauses)
 
     # 1) Try Cortex vector similarity (EMBED_TEXT_768 + VECTOR_COSINE_SIMILARITY)
     try:
@@ -227,24 +240,26 @@ def _semantic_search(
             ORDER BY SIMILARITY_SCORE DESC
             LIMIT {int(limit)}
         """
-        results = snowflake_conn.execute_query(query, (search_text,))
+        results = snowflake_conn.execute_query(query, tuple([search_text] + filter_params))
         rows = [dict(row) for row in results]
         if rows:
-            return rows
+            return ContextAuthorizer().filter_records(ctx, rows, record_type="ticket") if ctx else rows
     except Exception as e:
         logger.warning(f"Cortex vector similarity failed on {table}; using keyword fallback: {e}")
 
-    # 2) Keyword fallback (works even without Cortex vector functions)
+    # 2) Parameterized keyword fallback (no unescaped string interpolation)
     try:
         terms = [w for w in search_text.lower().split() if len(w) > 2][:5]
         if not terms:
             return []
-        safe_terms = [t.replace("'", "''") for t in terms]
         like_clauses = " OR ".join(
-            f"UPPER(COALESCE(TITLE,'')) LIKE UPPER('%{t}%') "
-            f"OR UPPER(COALESCE(DESCRIPTION,'')) LIKE UPPER('%{t}%')"
-            for t in safe_terms
+            "(UPPER(COALESCE(TITLE,'')) LIKE UPPER(%s) OR UPPER(COALESCE(DESCRIPTION,'')) LIKE UPPER(%s))"
+            for _ in terms
         )
+        like_params: List[Any] = []
+        for t in terms:
+            pat = f"%{t}%"
+            like_params.extend([pat, pat])
         query = f"""
             SELECT {select_columns}
             FROM {table}
@@ -253,41 +268,39 @@ def _semantic_search(
             ORDER BY TICKETNUMBER DESC
             LIMIT {int(limit)}
         """
-        results = snowflake_conn.execute_query(query)
-        return [dict(row) for row in results]
+        results = snowflake_conn.execute_query(query, tuple(filter_params + like_params))
+        rows = [dict(row) for row in results]
+        return ContextAuthorizer().filter_records(ctx, rows, record_type="ticket") if ctx else rows
     except Exception as e:
         logger.warning(f"Keyword fallback failed on {table}: {e}")
         return []
 
 
-def _fetch_similar_tickets(search_text: str, limit: int = 3) -> List[Dict[str, Any]]:
-    """Fetch tickets similar to `search_text` (vector similarity + keyword fallback)."""
-    return _semantic_search(f"{SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS", search_text, limit=limit)
+def _fetch_similar_tickets(search_text: str, limit: int = 3, ctx: Optional[TenantContext] = None) -> List[Dict[str, Any]]:
+    """Fetch tickets similar to `search_text` strictly within caller's TenantContext."""
+    target_schema = ctx.schema if ctx is not None else SF_SCHEMA
+    return _semantic_search(f"{SF_DATABASE}.{target_schema}.CTTC_MOCK_TICKETS", search_text, limit=limit, ctx=ctx)
 
 
-def _gather_ticket_context(user_message: str, current_user: str) -> Dict[str, Any]:
-    """Gather relevant ticket/DB context so the LLM can answer with real data.
-
-    For ticket/issue-related intents we pull the user's assigned tickets and —
-    when the user is looking for similar/resolved issues — semantically similar
-    tickets via Cortex.
-    """
+def _gather_ticket_context(user_message: str, current_user: str, ctx: Optional[TenantContext] = None) -> Dict[str, Any]:
+    """Gather relevant ticket/DB context strictly within caller's TenantContext."""
     intent = _detect_intent(user_message)
     context: Dict[str, Any] = {}
 
-    my_tickets = _fetch_my_tickets(current_user, limit=5)
+    my_tickets = _fetch_my_tickets(current_user, limit=5, ctx=ctx)
+    if ctx is not None:
+        my_tickets = ContextAuthorizer().filter_records(ctx, my_tickets, record_type="ticket")
     context["my_tickets"] = my_tickets
     if my_tickets:
         context["my_ticket_count"] = len(my_tickets)
 
     if intent in ("similar_tickets", "ai_resolution", "technical_issue"):
         search_text = user_message
-        # If the user references their latest ticket, search using its content.
         if my_tickets and any(w in user_message.lower() for w in ["latest ticket", "my ticket"]):
             latest = my_tickets[0]
             search_text = f"{latest.get('TITLE', '')} {latest.get('DESCRIPTION', '')}".strip()
         if search_text:
-            similar = _fetch_similar_tickets(search_text, limit=3)
+            similar = _fetch_similar_tickets(search_text, limit=3, ctx=ctx)
             context["similar_tickets"] = similar
 
     if not my_tickets:
@@ -299,28 +312,37 @@ def _gather_ticket_context(user_message: str, current_user: str) -> Dict[str, An
     return context
 
 
-# 1. GET /chatbot/tickets/my – Retrieves tickets assigned to the logged-in user
+# 1. GET /chatbot/tickets/my – Retrieves tickets strictly for the authenticated caller
 @router.get("/tickets/my", response_model=List[TicketResponse])
-async def get_my_tickets(request: Request):
-    """Retrieves tickets assigned to the logged-in user."""
+async def get_my_tickets(request: Request, ctx: TenantContext = Depends(get_tenant_context)):
+    """Retrieves tickets belonging strictly to the authenticated user/technician within their org."""
     try:
-        current_user = await get_current_technician_from_main_app(request)
-        
+        current_user = ctx.role_entity_id or ctx.username
+
         if not snowflake_conn:
             raise HTTPException(status_code=503, detail="Database connection not available. Please ensure Snowflake connection is properly configured.")
 
-        # Query real tickets from database assigned to current user
-        query = f"""
-            SELECT TICKETNUMBER, TITLE, DESCRIPTION, STATUS, PRIORITY, TECHNICIAN_ID
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
-            WHERE TECHNICIAN_ID = %s
-            ORDER BY TICKETNUMBER DESC
-            LIMIT 20
-        """
-        results = snowflake_conn.execute_query(query, (current_user,))
+        if ctx.role.lower() == "user":
+            query = f"""
+                SELECT TICKETNUMBER, TITLE, DESCRIPTION, STATUS, PRIORITY, TECHNICIAN_ID, USEREMAIL, USERID
+                FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
+                WHERE UPPER(USERID) = UPPER(%s) OR LOWER(USEREMAIL) = LOWER(%s)
+                ORDER BY TICKETNUMBER DESC
+                LIMIT 20
+            """
+            results = snowflake_conn.execute_query(query, (current_user, ctx.email or current_user))
+        else:
+            query = f"""
+                SELECT TICKETNUMBER, TITLE, DESCRIPTION, STATUS, PRIORITY, TECHNICIAN_ID
+                FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
+                WHERE TECHNICIAN_ID = %s OR UPPER(TECHNICIAN_ID) = UPPER(%s)
+                ORDER BY TICKETNUMBER DESC
+                LIMIT 20
+            """
+            results = snowflake_conn.execute_query(query, (current_user, current_user))
 
         tickets = []
-        for row in results:
+        for row in results or []:
             tickets.append(TicketResponse(
                 ticket_id=row.get('TICKETNUMBER', ''),
                 title=row.get('TITLE', ''),
@@ -332,37 +354,48 @@ async def get_my_tickets(request: Request):
 
         return tickets
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error fetching my tickets: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to fetch tickets: {str(e)}")
 
-# 2. GET /chatbot/tickets/search – Searches for tickets based on provided criteria
+# 2. GET /chatbot/tickets/search – Searches for authorised tickets based on provided criteria
 @router.get("/tickets/search", response_model=List[TicketResponse])
 async def search_tickets(
     q: str = Query(..., description="Search query"),
-    request: Request = None
+    request: Request = None,
+    ctx: TenantContext = Depends(get_tenant_context),
 ):
-    """Searches for tickets based on provided criteria."""
+    """Searches for authorised tickets based on provided criteria."""
     try:
-        current_user = await get_current_technician_from_main_app(request) if request else "T001"
-        
         if not snowflake_conn:
             raise HTTPException(status_code=503, detail="Database connection not available. Please ensure Snowflake connection is properly configured.")
 
-        # Search real tickets from database
         search_term = f"%{q}%"
-        query = f"""
-            SELECT TICKETNUMBER, TITLE, DESCRIPTION, STATUS, PRIORITY, TECHNICIANEMAIL
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
-            WHERE UPPER(TITLE) LIKE UPPER(%s)
-               OR UPPER(DESCRIPTION) LIKE UPPER(%s)
-            ORDER BY TICKETNUMBER DESC
-            LIMIT 20
-        """
-        results = snowflake_conn.execute_query(query, (search_term, search_term))
+        if ctx.role.lower() == "user":
+            query = f"""
+                SELECT TICKETNUMBER, TITLE, DESCRIPTION, STATUS, PRIORITY, TECHNICIANEMAIL, USEREMAIL, USERID
+                FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
+                WHERE (UPPER(TITLE) LIKE UPPER(%s) OR UPPER(DESCRIPTION) LIKE UPPER(%s))
+                  AND (UPPER(USERID) = UPPER(%s) OR LOWER(USEREMAIL) = LOWER(%s))
+                ORDER BY TICKETNUMBER DESC
+                LIMIT 20
+            """
+            results = snowflake_conn.execute_query(query, (search_term, search_term, ctx.username, ctx.email or ctx.username))
+        else:
+            query = f"""
+                SELECT TICKETNUMBER, TITLE, DESCRIPTION, STATUS, PRIORITY, TECHNICIANEMAIL
+                FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
+                WHERE UPPER(TITLE) LIKE UPPER(%s)
+                   OR UPPER(DESCRIPTION) LIKE UPPER(%s)
+                ORDER BY TICKETNUMBER DESC
+                LIMIT 20
+            """
+            results = snowflake_conn.execute_query(query, (search_term, search_term))
 
         tickets = []
-        for row in results:
+        for row in results or []:
             tickets.append(TicketResponse(
                 ticket_id=row.get('TICKETNUMBER', ''),
                 title=row.get('TITLE', ''),
@@ -374,24 +407,23 @@ async def search_tickets(
 
         return tickets
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error searching tickets: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to search tickets: {str(e)}")
 
-# 3. GET /chatbot/tickets/{ticket_id} – Fetches detailed information for a specific ticket
+# 3. GET /chatbot/tickets/{ticket_id} – Fetches detailed information for an authorised ticket
 @router.get("/tickets/{ticket_id}", response_model=TicketResponse)
-async def get_ticket(ticket_id: str, request: Request = None):
-    """Fetches detailed information for a specific ticket by using ticket number."""
+async def get_ticket(ticket_id: str, request: Request = None, ctx: TenantContext = Depends(get_tenant_context)):
+    """Fetches detailed information for a specific authorised ticket."""
     try:
-        current_user = await get_current_technician_from_main_app(request) if request else "T001"
-        
         if not snowflake_conn:
             raise HTTPException(status_code=503, detail="Database connection not available. Please ensure Snowflake connection is properly configured.")
 
-        # Query specific ticket from database
         query = f"""
-            SELECT TICKETNUMBER, TITLE, DESCRIPTION, STATUS, PRIORITY, TECHNICIANEMAIL
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+            SELECT TICKETNUMBER, TITLE, DESCRIPTION, STATUS, PRIORITY, TECHNICIANEMAIL, USEREMAIL, USERID
+            FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
             WHERE TICKETNUMBER = %s
         """
         results = snowflake_conn.execute_query(query, (ticket_id,))
@@ -400,6 +432,9 @@ async def get_ticket(ticket_id: str, request: Request = None):
             raise HTTPException(status_code=404, detail="Ticket not found")
 
         row = results[0]
+        if ctx.role.lower() == "user" and not ticket_belongs_to_user(row, ctx):
+            raise HTTPException(status_code=403, detail="Not authorised to access this ticket")
+
         return TicketResponse(
             ticket_id=row.get('TICKETNUMBER', ''),
             title=row.get('TITLE', ''),
@@ -417,21 +452,22 @@ async def get_ticket(ticket_id: str, request: Request = None):
 
 # 4. GET /chatbot/tickets/similar/{ticket_number} – Finds tickets similar to the specified ticket number
 @router.get("/tickets/similar/{ticket_number}", response_model=List[TicketResponse])
-async def find_similar_tickets(ticket_number: str, request: Request = None):
-    """Finds tickets similar to the specified ticket number using semantic similarity."""
+async def find_similar_tickets(ticket_number: str, request: Request = None, ctx: TenantContext = Depends(get_tenant_context)):
+    """Finds tickets similar to the specified ticket number (staff or authorised owner only)."""
     try:
-        current_user = await get_current_technician_from_main_app(request) if request else "T001"
-        
         if not snowflake_conn:
             raise HTTPException(status_code=503, detail="Database connection not available. Please ensure Snowflake connection is properly configured.")
 
-        # First, get the original ticket to find similar ones
         original_query = f"""
-            SELECT TITLE, DESCRIPTION, STATUS, PRIORITY, ISSUETYPE, SUBISSUETYPE
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+            SELECT TITLE, DESCRIPTION, STATUS, PRIORITY, ISSUETYPE, SUBISSUETYPE, USEREMAIL, USERID
+            FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
             WHERE TICKETNUMBER = %s
         """
         original_results = snowflake_conn.execute_query(original_query, (ticket_number,))
+        if original_results and ctx.role.lower() == "user" and not ticket_belongs_to_user(original_results[0], ctx):
+            raise HTTPException(status_code=403, detail="Not authorised to access this ticket")
+        if ctx.role.lower() == "user":
+            return []
 
         if not original_results:
             raise HTTPException(status_code=404, detail="Original ticket not found")
@@ -447,9 +483,9 @@ async def find_similar_tickets(ticket_number: str, request: Request = None):
         if not search_text:
             raise HTTPException(status_code=400, detail="Original ticket has no content to search for similar tickets")
 
-        # Semantic similarity search in TICKETS table (Cortex embeddings + keyword fallback)
+        # Semantic similarity search strictly within caller's org schema (Cortex embeddings + keyword fallback)
         tickets_results = _semantic_search(
-            f"{SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS",
+            f"{SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS",
             search_text,
             exclude_ticket=ticket_number,
             limit=5,
@@ -457,18 +493,22 @@ async def find_similar_tickets(ticket_number: str, request: Request = None):
                 "TICKETNUMBER, TITLE, DESCRIPTION, STATUS, PRIORITY, "
                 "TECHNICIANEMAIL, ISSUETYPE, SUBISSUETYPE, RESOLUTION"
             ),
+            ctx=ctx,
         )
 
-        # Semantic similarity search in COMPANY_4130_DATA table
-        company_results = _semantic_search(
-            f"{SF_DATABASE}.{SF_SCHEMA}.COMPANY_4130_DATA",
-            search_text,
-            limit=5,
-            select_columns=(
-                "TICKETNUMBER, TITLE, DESCRIPTION, STATUS, PRIORITY, "
-                "ISSUETYPE, SUBISSUETYPE, RESOLUTION"
-            ),
-        )
+        # COMPANY_4130_DATA only queried when explicitly enabled for caller's organisation
+        company_results = []
+        if ctx.features.get("company_kb_4130", False):
+            company_results = _semantic_search(
+                f"{SF_DATABASE}.{ctx.schema}.COMPANY_4130_DATA",
+                search_text,
+                limit=5,
+                select_columns=(
+                    "TICKETNUMBER, TITLE, DESCRIPTION, STATUS, PRIORITY, "
+                    "ISSUETYPE, SUBISSUETYPE, RESOLUTION"
+                ),
+                ctx=ctx,
+            )
         
         # Combine and sort results by similarity score
         all_results = []
@@ -594,27 +634,45 @@ _INTENT_INSTRUCTIONS = {
 
 # 5. POST /chatbot/chat – Sends a chat message to the chatbot for the resolution and general message
 @router.post("/chat", response_model=ChatResponse)
-async def chat_message(message: ChatMessage, request: Request = None):
-    """Sends a chat message to the chatbot.
-
-    EVERY prompt is routed to the LLM (Snowflake Cortex). The LLM internally decides
-    whether the request is in scope for the IT support assistant and answers accordingly
-    (help if in-scope, politely redirect if out-of-scope). The rule-based engine is only
-    used as a last-resort fallback if the LLM is genuinely unavailable.
-    """
+async def chat_message(message: ChatMessage, request: Request = None, ctx: TenantContext = Depends(get_tenant_context)):
+    """Sends a chat message to the chatbot under strict TenantContext isolation."""
     global last_llm_error, last_llm_error_at
     try:
-        current_user = await get_current_technician_from_main_app(request) if request else "T001"
+        check_rate_limit("chatbot", f"{ctx.organisation_id}:{ctx.identity_id}", max_requests=40, window_seconds=60)
+        current_user = ctx.role_entity_id or ctx.username
         user_message = message.message.strip()
-        session_id = message.session_id or f"anon_{datetime.now().timestamp():.0f}"
+        session_key = _scoped_session_key(ctx, message.session_id)
         intent = _detect_intent(user_message)
+
+        try:
+            PromptGuard().assert_safe(user_message)
+        except PromptInjectionDetected:
+            audit_logger.record(
+                action="CHATBOT_PROMPT_INJECTION_BLOCKED",
+                outcome="REJECTED",
+                organisation_id=ctx.organisation_id,
+                identity_id=ctx.identity_id,
+                role=ctx.role,
+                target=session_key,
+            )
+            raise HTTPException(status_code=400, detail="Input rejected by AI prompt security policy")
+
+        audit_logger.record(
+            action="CHATBOT_CHAT",
+            outcome="ALLOWED",
+            organisation_id=ctx.organisation_id,
+            identity_id=ctx.identity_id,
+            role=ctx.role,
+            target=session_key,
+            metadata={"intent": intent},
+        )
 
         # ---- ALWAYS try the LLM first, for every single prompt ----
         if llm_service:
             try:
-                # Gather ticket / similar-ticket context (via Snowflake Cortex AI_SIMILARITY)
-                ticket_context = _gather_ticket_context(user_message, current_user)
-                history = _get_conversation_history(session_id)
+                # Gather ticket / similar-ticket context scoped to TenantContext
+                ticket_context = _gather_ticket_context(user_message, current_user, ctx=ctx)
+                history = _get_conversation_history(session_key)
 
                 instructions = (
                     _SCOPE_INSTRUCTIONS + "\n\n"
@@ -629,8 +687,9 @@ async def chat_message(message: ChatMessage, request: Request = None):
                     system_instructions=instructions,
                 )
                 if ai_response and len(ai_response.strip()) > 10:  # Valid response
-                    _append_to_history(session_id, user_message, ai_response)
-                    return ChatResponse(response=ai_response)
+                    safe_reply, _ = OutputValidator().validate_and_sanitize(ctx, ai_response)
+                    _append_to_history(session_key, user_message, safe_reply)
+                    return ChatResponse(response=safe_reply)
 
             except Exception as e:
                 logger.error(f"LLM failed for intent '{intent}': {e}")
@@ -641,12 +700,12 @@ async def chat_message(message: ChatMessage, request: Request = None):
             try:
                 ai_response = llm_service.generate_interactive_ai_resolution(
                     user_problem=user_message,
-                    conversation_history=_get_conversation_history(session_id),
+                    conversation_history=_get_conversation_history(session_key),
                     similar_tickets=[],
-                    metadata={"user": current_user}
+                    metadata={"user": current_user, "organisation_id": ctx.organisation_id}
                 )
                 if ai_response and len(ai_response.strip()) > 10:
-                    _append_to_history(session_id, user_message, ai_response)
+                    _append_to_history(session_key, user_message, ai_response)
                     return ChatResponse(response=ai_response)
             except Exception as e:
                 logger.error(f"Interactive AI resolution failed: {e}")
@@ -660,17 +719,48 @@ async def chat_message(message: ChatMessage, request: Request = None):
             last_llm_error_at = datetime.now().isoformat()
 
         response_text = _generate_intelligent_response(user_message, current_user)
-        _append_to_history(session_id, user_message, response_text)
+        _append_to_history(session_key, user_message, response_text)
         return ChatResponse(response=response_text)
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Chat endpoint error: {e}")
         raise HTTPException(status_code=500, detail="Error processing chat message")
 
 
+@router.websocket("/ws")
+async def chatbot_websocket(websocket: WebSocket):
+    """Authenticated multi-tenant WebSocket channel for chatbot sessions."""
+    ctx = await authenticate_websocket(websocket)
+    if ctx is None:
+        return
+    await websocket.accept()
+    session_key = _scoped_session_key(ctx, websocket.query_params.get("session_id") or "ws")
+    try:
+        while True:
+            raw_msg = await websocket.receive_text()
+            try:
+                control_store.build_context_for_identity(ctx.identity_id, ctx.organisation_id, ctx.role)
+            except Exception:
+                await websocket.close(code=1008, reason="Session no longer active")
+                return
+            reply = _generate_intelligent_response(raw_msg.strip(), ctx.role_entity_id or ctx.username)
+            _append_to_history(session_key, raw_msg.strip(), reply)
+            await websocket.send_json({
+                "organisation_id": ctx.organisation_id,
+                "response": reply,
+                "timestamp": datetime.now().isoformat(),
+            })
+    except WebSocketDisconnect:
+        pass
+
+
 @router.get("/debug")
-async def debug_status():
-    """Diagnostic endpoint showing whether the LLM is wired in and any last error."""
+async def debug_status(ctx: TenantContext = Depends(get_tenant_context)):
+    """Diagnostic endpoint restricted to authenticated admins."""
+    if ctx.role.lower() != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
     return {
         "llm_service_initialized": llm_service is not None,
         "cortex_available": bool(llm_service and llm_service.cortex_available),

@@ -100,8 +100,20 @@ OPENAI_API_KEY = os.getenv('OPENAI_API_KEY', '')
 GROQ_API_KEY = os.getenv('GROQ_API_KEY', '')
 
 # Application Settings (loaded from .env)
+ENVIRONMENT = os.getenv('ENVIRONMENT', os.getenv('APP_ENV', 'development')).strip().lower()
 DEBUG = os.getenv('DEBUG', 'true').lower() == 'true'
 LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO')
+
+# Security & Multi-Organisation Governance
+_DEFAULT_CORS = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000"
+CORS_ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv('CORS_ALLOWED_ORIGINS', _DEFAULT_CORS).split(',')
+    if origin.strip()
+]
+WEBHOOK_HMAC_REQUIRED = os.getenv('WEBHOOK_HMAC_REQUIRED', 'true').lower() == 'true'
+RATE_LIMIT_LOGIN_PER_MIN = int(os.getenv('RATE_LIMIT_LOGIN_PER_MIN', '30'))
+RATE_LIMIT_API_PER_MIN = int(os.getenv('RATE_LIMIT_API_PER_MIN', '300'))
 
 # Ticket Configuration
 TICKET_SEQUENCE_FILE = os.path.join(DATA_DIR, "ticket_sequence.json")

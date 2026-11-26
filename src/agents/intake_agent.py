@@ -29,6 +29,7 @@ from src.agents.notification_agent import NotificationAgent
 from src.agents.assignment_agent import AssignmentAgentIntegration
 from src.agents.resolution_agent import ResolutionAgent
 from src.services.email_listener import EmailListenerService
+from src.services.ticket_counter import SnowflakeTicketNumberAllocator, TicketSequenceError
 from config import SF_DATABASE, SF_SCHEMA  # env-driven db/schema used to qualify SQL
 
 # Cross-platform file locking mechanism
@@ -101,6 +102,8 @@ class IntakeClassificationAgent:
         
         self.conn = self.db_connection.conn
         self.reference_data = self.data_manager.reference_data
+        self.db_router = None
+        self.ticket_allocator = SnowflakeTicketNumberAllocator(database=SF_DATABASE)
         
         # Initialize email monitoring service (optional)
         self.email_listener = None
@@ -126,21 +129,49 @@ class IntakeClassificationAgent:
         
         print("IntakeClassificationAgent initialized successfully")
 
-    def generate_ticket_number(self, ticket_data: Dict) -> str:
+    def generate_ticket_number(
+        self,
+        ticket_data: Dict,
+        tenant_context=None,
+        idempotency_key: Optional[str] = None,
+    ) -> str:
         """
         Generate a unique ticket number in format TYYYYMMDD.NNNN.
-        Finds the highest sequence number for today and increments dynamically.
-
-        Args:
-            ticket_data (dict): Ticket information
-
-        Returns:
-            str: Unique ticket number in format TYYYYMMDD.NNNN
+        Uses Snowflake SEQUENCE (via SnowflakeTicketNumberAllocator) whenever a
+        tenant DB router or Snowflake connection is available, never resetting daily.
         """
+        if tenant_context is not None and self.db_router and self.db_router.is_connected(tenant_context.organisation_id):
+            alloc = self.ticket_allocator.allocate(
+                tenant_context,
+                org_timezone=ticket_data.get("org_timezone", "UTC"),
+                idempotency_key=idempotency_key,
+            )
+            ticket_data["ticket_uid"] = alloc.ticket_uid
+            return alloc.ticket_number
+
+        if tenant_context is not None and self.db_connection and self.db_connection.is_connected():
+            def _fetch_sf_seq(_org_id: str, schema: str) -> int:
+                rows = self.db_connection.execute_query(f"SELECT {SF_DATABASE}.{schema}.SEQ_TICKET_NUMBER.NEXTVAL AS NEXT_VAL")
+                return int(rows[0]["NEXT_VAL"])
+
+            alloc = self.ticket_allocator.allocate(
+                tenant_context,
+                org_timezone=ticket_data.get("org_timezone", "UTC"),
+                idempotency_key=idempotency_key,
+                sequence_fetcher=_fetch_sf_seq,
+            )
+            ticket_data["ticket_uid"] = alloc.ticket_uid
+            return alloc.ticket_number
+
+        if tenant_context is not None and tenant_context.organisation_id.upper() != "CTTC":
+            raise TicketSequenceError(
+                f"Snowflake SEQUENCE unavailable for organisation '{tenant_context.organisation_id}'"
+            )
+
         now = datetime.now()
         date_part = now.strftime("%Y%m%d")
 
-        # Get next sequential number for today by checking database
+        # Get next sequential number for today by checking database (legacy CTTC offline path only)
         sequence_number = self._get_next_sequence_number_for_date(date_part)
 
         # Generate ticket number: TYYYYMMDD.NNNN
@@ -343,16 +374,18 @@ class IntakeClassificationAgent:
         """
         return self.ai_processor.extract_metadata(title, description, model)
 
-    def find_similar_tickets(self, title: str, description: str, extracted_metadata: Dict) -> List[Dict]:
+    def find_similar_tickets(self, title: str, description: str, extracted_metadata: Dict, tenant_context=None) -> List[Dict]:
         """
-        Searches the Snowflake database for similar tickets using Snowflake Cortex AI semantic similarity.
+        Searches the Snowflake database for similar tickets using Snowflake Cortex AI semantic similarity
+        strictly within the caller's organisation schema inside SF_DATABASE.
         """
         print("Searching for similar tickets using Snowflake Cortex AI semantic similarity...")
 
         similar_tickets = self._find_similar_tickets_by_metadata(
             title=title,
             description=description,
-            top_n=10
+            top_n=10,
+            tenant_context=tenant_context,
         )
 
         if similar_tickets:
@@ -365,32 +398,15 @@ class IntakeClassificationAgent:
     def _find_similar_tickets_by_metadata(self, title: str, description: str,
                                        main_issue: str = "", affected_system: str = "",
                                        technical_keywords: str = "", error_messages: str = "",
-                                       top_n: int = 10) -> List[Dict]:
+                                       top_n: int = 10, tenant_context=None) -> List[Dict]:
         """
-        Finds similar tickets using Snowflake Cortex AI semantic similarity matching.
-
-        This method leverages Snowflake Cortex semantic similarity (EMBED_TEXT_768
-        embeddings + VECTOR_COSINE_SIMILARITY) to find semantically similar tickets
-        based on the combined title and description text, rather than using
-        traditional keyword-based pattern matching.
-
-        NOTE: SNOWFLAKE.CORTEX.AI_SIMILARITY() is NOT available on this Snowflake
-        account (it raises "Unknown user-defined function"), so we use Cortex
-        embeddings + vector cosine similarity instead (verified working).
-
-        Args:
-            title (str): New ticket title
-            description (str): New ticket description
-            main_issue (str): Main issue description (legacy parameter, optional)
-            affected_system (str): Affected system/application (legacy parameter, optional)
-            technical_keywords (str): Technical keywords (legacy parameter, optional)
-            error_messages (str): Error messages (legacy parameter, optional)
-            top_n (int): Number of similar tickets to return (max 10)
-
-        Returns:
-            list: List of similar tickets ordered by semantic similarity score (highest first)
+        Finds similar tickets using Snowflake Cortex AI semantic similarity matching within tenant_context.schema.
         """
+        org_id = tenant_context.organisation_id if tenant_context is not None else "CTTC"
+        target_schema = tenant_context.schema if tenant_context is not None else SF_SCHEMA
         if not self.db_connection.conn:
+            if org_id != "CTTC":
+                return []
             print("Not connected to Snowflake. Falling back to local knowledgebase.json...")
             return self._find_similar_tickets_local_kb(title, description, top_n)
 
@@ -421,11 +437,11 @@ class IntakeClassificationAgent:
             ) AS SIMILARITY_SCORE
         FROM (
             SELECT TICKETNUMBER, TITLE, DESCRIPTION, ISSUETYPE, SUBISSUETYPE, PRIORITY, STATUS, RESOLUTION
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_CLOSED_TICKETS
+            FROM {SF_DATABASE}.{target_schema}.CTTC_MOCK_CLOSED_TICKETS
             WHERE TITLE IS NOT NULL AND DESCRIPTION IS NOT NULL
             UNION ALL
             SELECT TICKETNUMBER, TITLE, DESCRIPTION, ISSUETYPE, SUBISSUETYPE, PRIORITY, STATUS, RESOLUTION
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+            FROM {SF_DATABASE}.{target_schema}.CTTC_MOCK_TICKETS
             WHERE TITLE IS NOT NULL AND DESCRIPTION IS NOT NULL
         ) combined_tickets
         WHERE TRIM(TITLE) != ''
@@ -470,20 +486,22 @@ class IntakeClassificationAgent:
                     return filtered_results
                 else:
                     print(f"No tickets met minimum similarity threshold of {min_similarity_threshold}")
-                    return self._find_similar_tickets_keyword_fallback(title, description, top_n)
+                    return self._find_similar_tickets_keyword_fallback(title, description, top_n, tenant_context=tenant_context)
             else:
                 print("No similar tickets found using semantic similarity; trying keyword fallback...")
-                return self._find_similar_tickets_keyword_fallback(title, description, top_n)
+                return self._find_similar_tickets_keyword_fallback(title, description, top_n, tenant_context=tenant_context)
 
         except Exception as e:
             print(f"Error in semantic similarity search: {e}")
             print("Falling back to keyword-based similarity search...")
-            return self._find_similar_tickets_keyword_fallback(title, description, top_n)
+            return self._find_similar_tickets_keyword_fallback(title, description, top_n, tenant_context=tenant_context)
 
-    def _find_similar_tickets_keyword_fallback(self, title: str, description: str, top_n: int = 10) -> List[Dict]:
+    def _find_similar_tickets_keyword_fallback(self, title: str, description: str, top_n: int = 10, tenant_context=None) -> List[Dict]:
         """
-        Keyword-based similar-ticket search across Snowflake and local knowledgebase.json.
+        Keyword-based similar-ticket search within caller's schema (local KB fallback is CTTC only).
         """
+        org_id = tenant_context.organisation_id if tenant_context is not None else "CTTC"
+        target_schema = tenant_context.schema if tenant_context is not None else SF_SCHEMA
         stopwords = {
             "the", "a", "an", "is", "are", "was", "were", "in", "on", "at", "to",
             "for", "of", "and", "or", "with", "my", "it", "this", "that", "not",
@@ -494,7 +512,7 @@ class IntakeClassificationAgent:
         keywords = [w for w in dict.fromkeys(words) if len(w) > 3 and w not in stopwords][:8]
 
         if not keywords:
-            return self._find_similar_tickets_local_kb(title, description, top_n)
+            return self._find_similar_tickets_local_kb(title, description, top_n) if org_id == "CTTC" else []
 
         escaped_keywords = [kw.replace("'", "''") for kw in keywords]
         conditions = " OR ".join(
@@ -505,11 +523,11 @@ class IntakeClassificationAgent:
         SELECT TICKETNUMBER, TITLE, DESCRIPTION, ISSUETYPE, SUBISSUETYPE, PRIORITY, STATUS, RESOLUTION
         FROM (
             SELECT TICKETNUMBER, TITLE, DESCRIPTION, ISSUETYPE, SUBISSUETYPE, PRIORITY, STATUS, RESOLUTION
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_CLOSED_TICKETS
+            FROM {SF_DATABASE}.{target_schema}.CTTC_MOCK_CLOSED_TICKETS
             WHERE TITLE IS NOT NULL AND DESCRIPTION IS NOT NULL
             UNION ALL
             SELECT TICKETNUMBER, TITLE, DESCRIPTION, ISSUETYPE, SUBISSUETYPE, PRIORITY, STATUS, RESOLUTION
-            FROM {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
+            FROM {SF_DATABASE}.{target_schema}.CTTC_MOCK_TICKETS
             WHERE TITLE IS NOT NULL AND DESCRIPTION IS NOT NULL
         ) combined_tickets
         WHERE ({conditions})
@@ -522,10 +540,10 @@ class IntakeClassificationAgent:
                 print(f"Keyword fallback found {len(results)} similar tickets in Snowflake")
                 return results
             else:
-                return self._find_similar_tickets_local_kb(title, description, top_n)
+                return self._find_similar_tickets_local_kb(title, description, top_n) if org_id == "CTTC" else []
         except Exception as e:
             print(f"Keyword fallback search query failed: {e}; reading local knowledge base...")
-            return self._find_similar_tickets_local_kb(title, description, top_n)
+            return self._find_similar_tickets_local_kb(title, description, top_n) if org_id == "CTTC" else []
 
     def _find_similar_tickets_local_kb(self, title: str, description: str, top_n: int = 10) -> List[Dict]:
         """
@@ -605,26 +623,14 @@ class IntakeClassificationAgent:
     def process_new_ticket(self, ticket_name: str, ticket_description: str, ticket_title: str,
                           due_date: str, priority_initial: str, user_email: Optional[str] = None,
                           user_id: Optional[str] = None, phone_number: Optional[str] = None,
-                          extract_model: str = 'llama3.1-70b', classify_model: str = 'llama3.1-70b') -> Optional[Dict]:
+                          extract_model: str = 'llama3.1-70b', classify_model: str = 'llama3.1-70b',
+                          tenant_context=None, idempotency_key: Optional[str] = None) -> Optional[Dict]:
         """
         Orchestrates the entire process for a new incoming ticket.
-
-        Args:
-            ticket_name (str): Name of the person raising the ticket.
-            ticket_description (str): Description of the issue.
-            ticket_title (str): Title of the ticket.
-            due_date (str): Due date for the ticket (e.g., "YYYY-MM-DD").
-            priority_initial (str): Initial priority set by the user (e.g., "Medium").
-            user_email (str, optional): User's email address for notifications.
-            user_id (str, optional): User's unique identifier.
-            phone_number (str, optional): User's phone number.
-            extract_model (str): Model to use for metadata extraction.
-            classify_model (str): Model to use for classification.
-
-        Returns:
-            dict: The classified ticket data, or None if the process fails.
+        Supports optional TenantContext for strict multi-organisation segregation.
         """
-        print(f"\n--- Processing New Ticket: '{ticket_title}' ---")
+        org_id = tenant_context.organisation_id if tenant_context is not None else "CTTC"
+        print(f"\n--- Processing New Ticket: '{ticket_title}' (org={org_id}) ---")
 
         creation_time = datetime.now()
         ticket_date = creation_time.strftime("%Y-%m-%d")
@@ -636,7 +642,8 @@ class IntakeClassificationAgent:
             due_date = (creation_time + timedelta(days=p_days)).strftime("%Y-%m-%d")
 
         user_name_val = ticket_name or user_id or "Customer"
-        user_email_val = user_email if user_email and user_email.strip() else "customer@cttc.net"
+        default_domain_email = "customer@cttc.net" if org_id == "CTTC" else f"requester@{org_id.lower()}.invalid"
+        user_email_val = user_email if user_email and user_email.strip() else default_domain_email
 
         new_ticket_raw = {
             "name": user_name_val,
@@ -645,11 +652,16 @@ class IntakeClassificationAgent:
             "date": ticket_date,
             "time": ticket_time,
             "due_date": due_date,
-            "priority": priority_initial
+            "priority": priority_initial,
+            "organisation_id": org_id,
         }
 
-        # Generate unique ticket number
-        ticket_number = self.generate_ticket_number(new_ticket_raw)
+        # Generate unique ticket number (Snowflake SEQUENCE via TenantContext when connected)
+        ticket_number = self.generate_ticket_number(
+            new_ticket_raw,
+            tenant_context=tenant_context,
+            idempotency_key=idempotency_key,
+        )
 
         # Extract metadata
         extracted_metadata = self.extract_metadata(ticket_title, ticket_description, model=extract_model)
@@ -660,8 +672,13 @@ class IntakeClassificationAgent:
         print("Extracted Metadata:")
         print(json.dumps(extracted_metadata, indent=2))
 
-        # Find similar tickets using semantic similarity
-        similar_tickets = self.find_similar_tickets(ticket_title, ticket_description, extracted_metadata)
+        # Find similar tickets using semantic similarity within caller's schema
+        similar_tickets = self.find_similar_tickets(
+            ticket_title,
+            ticket_description,
+            extracted_metadata,
+            tenant_context=tenant_context,
+        )
         if similar_tickets:
             print(f"\nFound {len(similar_tickets)} similar tickets:")
             for i, ticket in enumerate(similar_tickets):
@@ -710,7 +727,10 @@ class IntakeClassificationAgent:
         # Process assignment after classification
         print("\n--- Processing Ticket Assignment ---")
         try:
-            assignment_result = self.assignment_agent.process_ticket_assignment({"new_ticket": final_ticket_data})
+            assignment_result = self.assignment_agent.process_ticket_assignment(
+                {"new_ticket": final_ticket_data},
+                tenant_context=tenant_context,
+            )
             final_ticket_data["assignment_result"] = assignment_result.get("assignment_result", {})
             print("Assignment Result:")
             try:
@@ -719,28 +739,39 @@ class IntakeClassificationAgent:
                 pass
         except Exception as e:
             print(f"❌ Assignment failed: {e}")
-            # Fallback to an active primary field technician instead of generic placeholder
-            issue_l = str(classified_data.get('ISSUETYPE', '')).lower()
-            if 'hardware' in issue_l or 'modem' in issue_l:
-                fb_tech = "Aric Rowland"
-                fb_id = "TECH-TR-01"
-                fb_email = "aric.rowland@cttc.net"
-            elif 'ont' in issue_l or 'optical' in issue_l:
-                fb_tech = "James Green"
-                fb_id = "TECH-ONT-01"
-                fb_email = "james.green@cttc.net"
-            else:
-                fb_tech = "Ray Flores"
-                fb_id = "TECH-ENG-01"
-                fb_email = "ray.flores@cttc.net"
+            if org_id == "CTTC":
+                # Preserve legacy CTTC field technician routing only within CTTC
+                issue_l = str(classified_data.get('ISSUETYPE', '')).lower()
+                if 'hardware' in issue_l or 'modem' in issue_l:
+                    fb_tech = "Aric Rowland"
+                    fb_id = "TECH-TR-01"
+                    fb_email = "aric.rowland@cttc.net"
+                elif 'ont' in issue_l or 'optical' in issue_l:
+                    fb_tech = "James Green"
+                    fb_id = "TECH-ONT-01"
+                    fb_email = "james.green@cttc.net"
+                else:
+                    fb_tech = "Ray Flores"
+                    fb_id = "TECH-ENG-01"
+                    fb_email = "ray.flores@cttc.net"
 
-            final_ticket_data["assignment_result"] = {
-                "status": "Assigned",
-                "assigned_technician": fb_tech,
-                "technician_id": fb_id,
-                "technician_email": fb_email,
-                "error": str(e)
-            }
+                final_ticket_data["assignment_result"] = {
+                    "status": "Assigned",
+                    "assigned_technician": fb_tech,
+                    "technician_id": fb_id,
+                    "technician_email": fb_email,
+                    "error": str(e)
+                }
+            else:
+                final_ticket_data["assignment_result"] = {
+                    "status": "Unassigned",
+                    "assigned_technician": None,
+                    "technician_id": None,
+                    "technician_email": None,
+                    "admin_alert_required": True,
+                    "reasoning": f"No eligible {org_id} technician available — manual admin review required",
+                    "error": str(e),
+                }
 
         # Send comprehensive notifications asynchronously in background
         def _send_notifications_async():

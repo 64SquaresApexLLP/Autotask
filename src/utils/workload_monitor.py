@@ -25,30 +25,45 @@ class WorkloadSnapshot:
 
 class RealTimeWorkloadMonitor:
     """
-    Real-time workload monitoring system for technicians
-    
-    Provides continuous monitoring and alerting for workload changes
+    Organisation-aware real-time workload monitoring system with distributed worker lease checks.
     """
-    
-    def __init__(self, assignment_agent, monitoring_interval: int = 60):
-        """
-        Initialize the workload monitor
-        
-        Args:
-            assignment_agent: Instance of AssignmentAgentIntegration
-            monitoring_interval: Monitoring interval in seconds (default: 60)
-        """
+
+    def __init__(
+        self,
+        assignment_agent,
+        monitoring_interval: int = 60,
+        instance_id: Optional[str] = None,
+        lease_acquirer=None,
+    ):
         self.assignment_agent = assignment_agent
         self.monitoring_interval = monitoring_interval
+        self.instance_id = instance_id or f"worker-{threading.get_ident()}"
+        self.lease_acquirer = lease_acquirer
         self.is_monitoring = False
         self.monitor_thread = None
         self.workload_history: Dict[str, List[WorkloadSnapshot]] = {}
         self.current_workloads: Dict[str, int] = {}
         self.workload_alerts: List[Dict] = []
-        
-        # Workload thresholds for alerts
+
         self.high_workload_threshold = 8
         self.critical_workload_threshold = 12
+
+    def _acquire_cycle_lease(self, org_id: str) -> bool:
+        if self.lease_acquirer is None:
+            return True
+        try:
+            return bool(self.lease_acquirer(f"WORKLOAD_MONITOR:{org_id}", self.instance_id, max(30, self.monitoring_interval)))
+        except Exception as exc:
+            logger.error("Failed acquiring worker lease for %s: %s", org_id, exc)
+            return False
+
+    def refresh_organisation_workloads(self, tenant_context) -> Dict[str, int]:
+        """Refresh workloads strictly within a single organisation's TenantContext under lease lock."""
+        org_id = tenant_context.organisation_id
+        if not self._acquire_cycle_lease(org_id):
+            logger.info("Skipping workload cycle for %s: lease held by another worker", org_id)
+            return {}
+        return self.assignment_agent.refresh_all_technician_workloads(tenant_context=tenant_context)
         
     def start_monitoring(self):
         """Start real-time workload monitoring"""

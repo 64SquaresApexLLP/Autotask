@@ -1,10 +1,18 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Bot, User, Wrench, ShieldCheck, Eye, EyeOff, Loader2 } from 'lucide-react';
+import { Bot, User, Wrench, ShieldCheck, Eye, EyeOff, Loader2, Building2 } from 'lucide-react';
 import useAuth from '../hooks/useAuth';
+import { authService } from '../services/authService.js';
+
+const DEFAULT_ORGANISATIONS = [
+  { organisation_id: 'CTTC', organisation_name: 'CTTC' },
+  { organisation_id: '64_SQUARES', organisation_name: '64 Squares' },
+];
 
 const Login = () => {
   const { login, loading, error: authError, clearError } = useAuth();
+  const [organisations, setOrganisations] = useState(DEFAULT_ORGANISATIONS);
+  const [selectedOrganisation, setSelectedOrganisation] = useState('CTTC');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState('');
@@ -12,11 +20,25 @@ const Login = () => {
   const [showPassword, setShowPassword] = useState(false);
   const navigate = useNavigate();
 
+  useEffect(() => {
+    let mounted = true;
+    authService.getOrganisations()
+      .then((res) => {
+        if (mounted && Array.isArray(res?.organisations) && res.organisations.length > 0) {
+          setOrganisations(res.organisations);
+        }
+      })
+      .catch(() => {
+        // Keep safe default CTTC / 64 Squares options if backend is still starting
+      });
+    return () => { mounted = false; };
+  }, []);
+
   const handleLogin = async () => {
     const trimmedUsername = username.trim();
     const trimmedPassword = password.trim();
 
-    if (!trimmedUsername || !trimmedPassword || !role) {
+    if (!selectedOrganisation || !trimmedUsername || !trimmedPassword || !role) {
       setError('All fields are required');
       return;
     }
@@ -25,7 +47,12 @@ const Login = () => {
     clearError();
 
     try {
-      await login({ username: trimmedUsername, password: trimmedPassword, role });
+      await login({
+        username: trimmedUsername,
+        password: trimmedPassword,
+        role,
+        selected_organisation: selectedOrganisation,
+      });
 
       // Navigate based on role
       if (role === 'user') {
@@ -63,6 +90,36 @@ const Login = () => {
         )}
 
         <div className="space-y-6">
+          {/* Organisation Selection */}
+          <div className="mb-4">
+            <label className="block text-gray-700 mb-3 font-semibold text-base">Select Your Organisation</label>
+            <div className="grid grid-cols-2 gap-3">
+              {organisations.map((org) => {
+                const isSelected = selectedOrganisation === org.organisation_id;
+                return (
+                  <button
+                    key={org.organisation_id}
+                    type="button"
+                    onClick={() => setSelectedOrganisation(org.organisation_id)}
+                    className={`p-3.5 border-2 rounded-xl flex items-center justify-center space-x-2.5 transition-all duration-200 cursor-pointer ${isSelected
+                        ? 'border-[#00ABE4] bg-[#E9F1FA] shadow-md'
+                        : 'border-gray-200 hover:border-gray-300'
+                      }`}
+                  >
+                    <div className={`p-2 rounded-full ${isSelected ? 'bg-[#00ABE4] text-white' : 'bg-gray-100 text-gray-600'
+                      }`}>
+                      <Building2 className="w-4 h-4" />
+                    </div>
+                    <span className={`font-medium text-sm ${isSelected ? 'text-[#00ABE4] font-semibold' : 'text-gray-700'
+                      }`}>
+                      {org.organisation_name}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Enhanced 3-Way Role Selection */}
           <div className="mb-6">
             <label className="block text-gray-700 mb-3 font-semibold text-base">Select Your Role</label>

@@ -70,10 +70,8 @@ const AuthProvider = ({ children }) => {
       const response = await authService.login(credentials);
 
       const userData = {
-        username: credentials.username,
-        role: credentials.role || 'user',
-        token: response.access_token,
         ...response.user,
+        token: response.access_token,
         // Ensure phone number is always saved with the stored user in localStorage
         phone_number: response.user?.phone_number || response.user?.phone || '',
       };

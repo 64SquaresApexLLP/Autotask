@@ -37,14 +37,14 @@ const TECHNICIAN_DISPLAY_MAP = {
 const transformTicketData = (ticket) => {
   if (!ticket) return null;
 
-  // Use real technician ID from Snowflake, fallback to name/email
+  // Use real technician ID from Snowflake or explicit Unassigned state (never force CTTC 'Ray Flores')
   const technicianId = ticket.TECHNICIAN_ID || ticket.technician_id;
   const rawAssigned = ticket.assigned_technician || ticket.ASSIGNED_TECHNICIAN || technicianId || ticket.TECHNICIANEMAIL || ticket.technician_email || null;
   let assignedTechnician = rawAssigned;
   if (!assignedTechnician || assignedTechnician === 'IT Manager' || assignedTechnician === 'itmanager@company.com' || assignedTechnician === 'Fallback Support') {
-    assignedTechnician = technicianId ? (TECHNICIAN_DISPLAY_MAP[technicianId] || 'Ray Flores') : 'Ray Flores';
+    assignedTechnician = technicianId ? (TECHNICIAN_DISPLAY_MAP[technicianId] || technicianId) : 'Unassigned';
   }
-  const technicianDisplayName = assignedTechnician ? (TECHNICIAN_DISPLAY_MAP[assignedTechnician] || assignedTechnician) : null;
+  const technicianDisplayName = assignedTechnician ? (TECHNICIAN_DISPLAY_MAP[assignedTechnician] || assignedTechnician) : 'Unassigned';
 
     // Parse creation timestamp from Snowflake or ticket number
   let createdAt = ticket.CREATED_AT || ticket.created_at || ticket.DATE || ticket.date;

@@ -37,7 +37,7 @@ import {
   ExternalLink
 } from "lucide-react";
 import useAuth from '../../hooks/useAuth';
-import { API_BASE_URL } from '../../config/api';
+import apiService from '../../services/api';
 
 const Analytics = () => {
   const { user } = useAuth();
@@ -60,13 +60,7 @@ const Analytics = () => {
       setError('');
 
       const techId = user?.username || 'all';
-      const response = await fetch(`${API_BASE_URL}/analytics/${encodeURIComponent(techId)}`);
-
-      if (!response.ok) {
-        throw new Error(`HTTP Error: ${response.status}`);
-      }
-
-      const data = await response.json();
+      const data = await apiService.get(`/analytics/${encodeURIComponent(techId)}`);
       setAnalyticsData(data);
       setLastUpdated(new Date());
     } catch (err) {
