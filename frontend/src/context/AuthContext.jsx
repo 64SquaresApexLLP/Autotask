@@ -13,12 +13,12 @@ const AuthProvider = ({ children }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
 
-  /** Clear all auth state and send the user to the login page. */
+  /** Clear all local auth state without re-triggering authenticated API calls. */
   const forceLogout = useCallback(() => {
     authService.removeAuthToken();
-    authService.logout().catch(() => {});
-    setUser(null);
+    authService.removeRefreshToken();
     localStorage.removeItem('user');
+    setUser(null);
   }, []);
 
   // Initialize auth state on app load

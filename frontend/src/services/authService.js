@@ -25,11 +25,14 @@ export const authService = {
   },
 
   /**
-   * Logout user – clears both tokens locally and notifies the backend.
+   * Logout user – clears both tokens locally and notifies the backend if a token exists.
    */
   async logout() {
+    const token = apiService.getAuthToken();
     try {
-      await apiService.post(API_ENDPOINTS.AUTH.LOGOUT);
+      if (token) {
+        await apiService.post(API_ENDPOINTS.AUTH.LOGOUT);
+      }
     } catch (error) {
       console.warn('Logout API call failed:', error.message);
     } finally {
@@ -87,9 +90,13 @@ export const authService = {
     return apiService.getAuthToken();
   },
 
-  /** Expose so AuthContext can remove the token directly. */
+  /** Expose so AuthContext can remove tokens directly. */
   removeAuthToken() {
     apiService.removeAuthToken();
+  },
+
+  removeRefreshToken() {
+    apiService.removeRefreshToken();
   },
 };
 

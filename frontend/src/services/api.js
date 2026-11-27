@@ -135,7 +135,10 @@ class ApiService {
       clearTimeout(timeoutId);
 
       // ── Auto-refresh on 401 ──────────────────────────────────────────────
-      const isAuthEndpoint = endpoint.includes('/auth/login') || endpoint.includes('/auth/refresh');
+      const isAuthEndpoint =
+        endpoint.includes('/auth/login') ||
+        endpoint.includes('/auth/refresh') ||
+        endpoint.includes('/auth/logout');
       if (response.status === 401 && !_isRetry && !isAuthEndpoint) {
         try {
           await this._silentRefresh();

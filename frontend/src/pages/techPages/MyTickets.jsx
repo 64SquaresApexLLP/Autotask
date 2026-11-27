@@ -64,7 +64,7 @@ const MyTickets = () => {
       setError("");
 
       // Get all tickets and filter for current technician
-      const allTickets = await ticketService.getAllTickets({ limit: 100 });
+      const allTickets = await ticketService.getAllTickets({ limit: 300 });
       const currentUserId = (user?.username || '').trim().toLowerCase();
       const currentUserEmail = (user?.email || '').trim().toLowerCase();
       const currentFullName = (user?.full_name || '').trim().toLowerCase();

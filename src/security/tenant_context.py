@@ -565,6 +565,10 @@ class ControlSessionStore:
         if role_l not in VALID_ROLES:
             raise AuthorizationError(f"Invalid role '{requested_role}'")
 
+        db_fallback_reason: Optional[str] = None
+        fallback_matched_assign: Optional[Dict[str, Any]] = None
+        other_role_matched = False
+
         with self._lock:
             # First check if username resolves to any identity at all (for clearer role-denial vs unknown-user distinction)
             norm = u_clean.lower()
@@ -575,6 +579,12 @@ class ControlSessionStore:
             }
 
             candidates = self._resolve_candidates(u_clean, role_l)
+            if len(candidates) > 1 and selected_organisation:
+                sel_clean = selected_organisation.strip().upper()
+                narrowed = [c for c in candidates if c[1]["organisation_id"] == sel_clean]
+                if len(narrowed) >= 1:
+                    candidates = narrowed
+
             if len(candidates) > 1:
                 self.audit.record(
                     action="AUTH_LOGIN",
@@ -616,68 +626,56 @@ class ControlSessionStore:
                     )
                     raise AuthenticationError("Organisation membership is suspended")
 
-                if not verify_stored_password(p_clean, assign["password_hash"]):
+                if verify_stored_password(p_clean, assign["password_hash"]):
+                    cfg = self.org_configs.get(org_id, {})
+                    ctx = TenantContext(
+                        organisation_id=org_id,
+                        organisation_name=org["organisation_name"],
+                        schema=org["schema"],
+                        reporting_schema=org["reporting_schema"],
+                        identity_id=ident["identity_id"],
+                        role=role_l,
+                        role_entity_id=assign["role_entity_id"],
+                        permissions_scope=assign.get("permissions_scope", ""),
+                        features=dict(cfg.get("features", {})),
+                        token_version=ident["token_version"],
+                        username=assign["username"],
+                        email=assign["email"],
+                        full_name=assign["full_name"],
+                        phone_number=assign.get("phone_number", ""),
+                        technician_role=assign.get("technician_role", ""),
+                    )
                     self.audit.record(
                         action="AUTH_LOGIN",
-                        outcome="FAILED",
+                        outcome="SUCCESS",
                         organisation_id=org_id,
                         identity_id=ident["identity_id"],
                         role=role_l,
                         ip_address=ip_address,
-                        metadata={"reason": "invalid_password"},
                     )
-                    raise AuthenticationError("Incorrect username or password")
+                    return ctx
 
-                cfg = self.org_configs.get(org_id, {})
-                ctx = TenantContext(
-                    organisation_id=org_id,
-                    organisation_name=org["organisation_name"],
-                    schema=org["schema"],
-                    reporting_schema=org["reporting_schema"],
-                    identity_id=ident["identity_id"],
-                    role=role_l,
-                    role_entity_id=assign["role_entity_id"],
-                    permissions_scope=assign.get("permissions_scope", ""),
-                    features=dict(cfg.get("features", {})),
-                    token_version=ident["token_version"],
-                    username=assign["username"],
-                    email=assign["email"],
-                    full_name=assign["full_name"],
-                    phone_number=assign.get("phone_number", ""),
-                    technician_role=assign.get("technician_role", ""),
-                )
-                self.audit.record(
-                    action="AUTH_LOGIN",
-                    outcome="SUCCESS",
-                    organisation_id=org_id,
-                    identity_id=ident["identity_id"],
-                    role=role_l,
-                    ip_address=ip_address,
-                )
-                return ctx
-
-            # If alias exists in CONTROL for another role, verify password against those roles
-            # BEFORE deciding between 401 vs 403 so unpermitted role escalation fails with 403 cleanly
-            if any_alias_iids:
+                # In-memory seed/cache password did not match; allow authoritative Snowflake DB check before failing
+                db_fallback_reason = "password_mismatch"
+                fallback_matched_assign = assign
+            elif any_alias_iids:
                 for iid in any_alias_iids:
                     ident = self.identities.get(iid)
                     if not ident or not ident["is_active"]:
                         continue
                     for (r_iid, r_org, _r_role), assign in self.role_assignments.items():
                         if r_iid == iid and assign["is_active"] and verify_stored_password(p_clean, assign["password_hash"]):
-                            self.audit.record(
-                                action="AUTH_ROLE_ESCALATION_BLOCKED",
-                                outcome="REJECTED",
-                                organisation_id=r_org,
-                                identity_id=iid,
-                                role=role_l,
-                                ip_address=ip_address,
-                                metadata={"requested_role": role_l, "actual_role": _r_role},
-                            )
-                            raise AuthorizationError(f"User is not authorised for role '{role_l}'")
-                raise AuthenticationError("Incorrect username or password")
+                            other_role_matched = True
+                            fallback_matched_assign = assign
+                            break
+                    if other_role_matched:
+                        break
+                db_fallback_reason = "role_mismatch" if other_role_matched else "unknown_user"
+            else:
+                db_fallback_reason = "unknown_user"
 
-        # Optional live Snowflake tenant DB fallback lookup (preserves Snowflake-persisted accounts across restarts)
+        # Live Snowflake fallback across active tenant schemas (runs when unknown in memory OR
+        # when memory CSV/dev seed differs from Snowflake table credentials / role split)
         if self._db_authenticator:
             try:
                 db_user = self._db_authenticator(u_clean, p_clean, role_l, selected_organisation=selected_organisation)
@@ -685,12 +683,26 @@ class ControlSessionStore:
                 db_user = self._db_authenticator(u_clean, p_clean, role_l)
             if db_user:
                 if db_user.get("role_mismatch"):
+                    self.audit.record(
+                        action="AUTH_ROLE_ESCALATION_BLOCKED",
+                        outcome="REJECTED",
+                        organisation_id=str(db_user.get("organisation_id") or selected_organisation or "CTTC").strip().upper(),
+                        role=role_l,
+                        ip_address=ip_address,
+                        target=u_clean,
+                        metadata={"requested_role": role_l, "actual_role": db_user.get("actual_role")},
+                    )
                     raise AuthorizationError(f"User is not authorised for role '{role_l}'")
                 org_id = str(db_user.get("organisation_id") or selected_organisation or "CTTC").strip().upper()
                 if org_id not in self.organisations:
                     raise AuthorizationError(f"Unknown organisation '{org_id}'")
+                target_iid = (
+                    fallback_matched_assign["identity_id"]
+                    if (db_fallback_reason == "password_mismatch" and fallback_matched_assign and fallback_matched_assign.get("organisation_id") == org_id)
+                    else f"id-sf-{org_id.lower()}-{role_l}-{db_user['username'].lower()}"
+                )
                 iid = self.register_account(
-                    identity_id=f"id-sf-{org_id.lower()}-{role_l}-{db_user['username'].lower()}",
+                    identity_id=target_iid,
                     organisation_id=org_id,
                     username=db_user["username"],
                     email=db_user.get("email") or "",
@@ -703,7 +715,39 @@ class ControlSessionStore:
                     permissions_scope=db_user.get("permissions_scope") or "",
                     allow_shared_email_across_roles=True,
                 )
+                self.audit.record(
+                    action="AUTH_LOGIN",
+                    outcome="SUCCESS",
+                    organisation_id=org_id,
+                    identity_id=iid,
+                    role=db_user["role"],
+                    ip_address=ip_address,
+                )
                 return self.build_context_for_identity(iid, org_id, db_user["role"])
+
+        if db_fallback_reason == "role_mismatch" and fallback_matched_assign:
+            self.audit.record(
+                action="AUTH_ROLE_ESCALATION_BLOCKED",
+                outcome="REJECTED",
+                organisation_id=fallback_matched_assign.get("organisation_id", ""),
+                identity_id=fallback_matched_assign.get("identity_id", ""),
+                role=role_l,
+                ip_address=ip_address,
+                metadata={"requested_role": role_l, "actual_role": fallback_matched_assign.get("role", "")},
+            )
+            raise AuthorizationError(f"User is not authorised for role '{role_l}'")
+
+        if db_fallback_reason == "password_mismatch" and fallback_matched_assign:
+            self.audit.record(
+                action="AUTH_LOGIN",
+                outcome="FAILED",
+                organisation_id=fallback_matched_assign.get("organisation_id", ""),
+                identity_id=fallback_matched_assign.get("identity_id", ""),
+                role=role_l,
+                ip_address=ip_address,
+                metadata={"reason": "invalid_password"},
+            )
+            raise AuthenticationError("Incorrect username or password")
 
         self.audit.record(
             action="AUTH_LOGIN",

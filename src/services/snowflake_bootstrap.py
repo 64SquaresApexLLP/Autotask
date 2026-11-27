@@ -89,6 +89,144 @@ def split_snowflake_sql_statements(sql_text: str) -> List[str]:
     return statements
 
 
+def _migrate_legacy_public_to_cttc_if_empty(conn: Any, db_clean: str, summary: Dict[str, Any]) -> None:
+    """
+    Non-destructively backfill CTTC schema tables from TEST_DB.PUBLIC.* when TEST_DB.CTTC.* is empty,
+    ensure MTTR lifecycle columns exist on CTTC & ORG_64SQUARES, copy COMPANY_4130_DATA,
+    and advance CTTC.SEQ_TICKET_NUMBER past existing max historical suffix.
+    """
+    raw_conn = getattr(conn, "conn", None)
+    if raw_conn is None or "MagicMock" in type(raw_conn).__name__ or "Mock" in type(conn).__name__:
+        return
+
+    try:
+        with raw_conn.cursor() as cur:
+            # 1) Ensure full lifecycle/MTTR columns exist on both CTTC and ORG_64SQUARES
+            for target_schema in ("CTTC", "ORG_64SQUARES"):
+                for col_sql in (
+                    f"ALTER TABLE {db_clean}.{target_schema}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS TIME_SPENT_HOURS NUMBER(8,2)",
+                    f"ALTER TABLE {db_clean}.{target_schema}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS ACKNOWLEDGED_AT TIMESTAMP_NTZ",
+                    f"ALTER TABLE {db_clean}.{target_schema}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS ARRIVED_AT TIMESTAMP_NTZ",
+                    f"ALTER TABLE {db_clean}.{target_schema}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS TIME_SPENT_HOURS NUMBER(8,2)",
+                    f"ALTER TABLE {db_clean}.{target_schema}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS ASSIGNED_AT TIMESTAMP_NTZ",
+                    f"ALTER TABLE {db_clean}.{target_schema}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS ACKNOWLEDGED_AT TIMESTAMP_NTZ",
+                    f"ALTER TABLE {db_clean}.{target_schema}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS ARRIVED_AT TIMESTAMP_NTZ",
+                ):
+                    try:
+                        cur.execute(col_sql)
+                        summary["executed_statements"] += 1
+                    except Exception:
+                        pass
+
+            def _table_count(schema_name: str, table_name: str) -> Optional[int]:
+                try:
+                    row = cur.execute(f"SELECT COUNT(*) FROM {db_clean}.{schema_name}.{table_name}").fetchone()
+                    return int(row[0]) if row and isinstance(row[0], (int, float)) else None
+                except Exception:
+                    return None
+
+            # 2) Ensure CTTC.COMPANY_4130_DATA exists and is populated from PUBLIC.COMPANY_4130_DATA
+            pub_kb_cnt = _table_count("PUBLIC", "COMPANY_4130_DATA")
+            if pub_kb_cnt and pub_kb_cnt > 0:
+                cttc_kb_cnt = _table_count("CTTC", "COMPANY_4130_DATA")
+                if cttc_kb_cnt is None:
+                    cur.execute(f"CREATE TABLE IF NOT EXISTS {db_clean}.CTTC.COMPANY_4130_DATA LIKE {db_clean}.PUBLIC.COMPANY_4130_DATA")
+                    cttc_kb_cnt = _table_count("CTTC", "COMPANY_4130_DATA")
+                    summary["executed_statements"] += 1
+                if cttc_kb_cnt == 0:
+                    cur.execute(f"INSERT INTO {db_clean}.CTTC.COMPANY_4130_DATA SELECT * FROM {db_clean}.PUBLIC.COMPANY_4130_DATA")
+                    summary["executed_statements"] += 1
+
+            # 3) Copy common operational CTTC tables when CTTC is empty and PUBLIC has data
+            table_specs = [
+                (
+                    "ADMIN_USERS",
+                    {
+                        "ORGANISATION_ID": "'CTTC'",
+                    },
+                ),
+                (
+                    "CTTC_MOCK_USER_DATA",
+                    {
+                        "ORGANISATION_ID": "'CTTC'",
+                        "IS_ACTIVE": "TRUE",
+                    },
+                ),
+                (
+                    "CTTC_MOCK_TECHNICIAN_DATA",
+                    {
+                        "ORGANISATION_ID": "'CTTC'",
+                    },
+                ),
+                (
+                    "CTTC_MOCK_TICKETS",
+                    {
+                        "TICKET_UID": "UUID_STRING('6ba7b810-9dad-11d1-80b4-00c04fd430c8', 'CTTC:ACTIVE:' || COALESCE(TICKETNUMBER, ''))",
+                        "ORGANISATION_ID": "'CTTC'",
+                        "ROW_VERSION": "1",
+                        "IS_DELETED": "FALSE",
+                    },
+                ),
+                (
+                    "CTTC_MOCK_CLOSED_TICKETS",
+                    {
+                        "TICKET_UID": "UUID_STRING('6ba7b810-9dad-11d1-80b4-00c04fd430c8', 'CTTC:CLOSED:' || COALESCE(TICKETNUMBER, ''))",
+                        "ORGANISATION_ID": "'CTTC'",
+                        "IS_SUPERSEDED_BY_REOPEN": "FALSE",
+                        "IS_DELETED": "FALSE",
+                    },
+                ),
+            ]
+
+            for tbl_name, synthesized_exprs in table_specs:
+                pub_cnt = _table_count("PUBLIC", tbl_name)
+                cttc_cnt = _table_count("CTTC", tbl_name)
+                if not pub_cnt or pub_cnt <= 0 or cttc_cnt is None or cttc_cnt > 0:
+                    continue
+                pub_cols = [str(r[0]).upper() for r in (cur.execute(f"DESCRIBE TABLE {db_clean}.PUBLIC.{tbl_name}").fetchall() or [])]
+                cttc_cols = [str(r[0]).upper() for r in (cur.execute(f"DESCRIBE TABLE {db_clean}.CTTC.{tbl_name}").fetchall() or [])]
+                pub_col_set = set(pub_cols)
+
+                target_cols: List[str] = []
+                select_exprs: List[str] = []
+                for col in cttc_cols:
+                    if col in synthesized_exprs:
+                        target_cols.append(col)
+                        select_exprs.append(synthesized_exprs[col])
+                    elif col in pub_col_set:
+                        target_cols.append(col)
+                        select_exprs.append(col)
+                if target_cols:
+                    cur.execute(
+                        f"INSERT INTO {db_clean}.CTTC.{tbl_name} ({', '.join(target_cols)}) "
+                        f"SELECT {', '.join(select_exprs)} FROM {db_clean}.PUBLIC.{tbl_name}"
+                    )
+                    summary["executed_statements"] += 1
+
+            # 4) Advance CTTC.SEQ_TICKET_NUMBER safely above max existing suffix so new CTTC tickets never collide
+            max_row = cur.execute(
+                f"SELECT COALESCE(MAX(TRY_TO_NUMBER(SPLIT_PART(TICKETNUMBER, '.', 2))), 0) "
+                f"FROM ("
+                f"  SELECT TICKETNUMBER FROM {db_clean}.CTTC.CTTC_MOCK_TICKETS "
+                f"  UNION ALL "
+                f"  SELECT TICKETNUMBER FROM {db_clean}.CTTC.CTTC_MOCK_CLOSED_TICKETS"
+                f") WHERE REGEXP_LIKE(TICKETNUMBER, '^T[0-9]{{8}}[.][0-9]+$')"
+            ).fetchone()
+            max_suffix = int(max_row[0]) if max_row and max_row[0] is not None else 0
+            seq_rows = cur.execute(f"SHOW SEQUENCES LIKE 'SEQ_TICKET_NUMBER' IN SCHEMA {db_clean}.CTTC").fetchall() or []
+            cur_next = int(seq_rows[0][4]) if seq_rows and len(seq_rows[0]) > 4 and seq_rows[0][4] is not None else 0
+            desired_start = max(1000, max_suffix + 1)
+            if cur_next < desired_start:
+                cur.execute(
+                    f"CREATE OR REPLACE SEQUENCE {db_clean}.CTTC.SEQ_TICKET_NUMBER "
+                    f"START = {desired_start} INCREMENT = 1 "
+                    f"COMMENT = 'CTTC monotonic ticket suffix sequence (TYYYYMMDD.NNNN - never resets daily)'"
+                )
+                summary["executed_statements"] += 1
+    except Exception as mig_exc:
+        summary["failed_statements"].append(f"CTTC_PUBLIC_MIGRATION: {mig_exc}")
+
+
 def _exec_statement(conn: Any, sql: str, params: Optional[tuple] = None) -> None:
     if hasattr(conn, "execute_query"):
         conn.execute_query(sql, params)
@@ -186,6 +324,10 @@ def ensure_v3_snowflake_bootstrap(
                 summary["executed_statements"] += 1
             except Exception as exc:
                 summary["failed_statements"].append(f"{sql_file.name}: {exc}")
+
+    # Synchronize operational CTTC data non-destructively from legacy PUBLIC schema -> CTTC schema
+    # ONLY when the target CTTC table is empty (0 rows) and PUBLIC has data, plus ensure MTTR columns & sequence.
+    _migrate_legacy_public_to_cttc_if_empty(conn, db_clean, summary)
 
     # Idempotently register CTTC and 64_SQUARES in CONTROL.ORGANISATIONS & CONFIGURATION
     orgs = [

@@ -335,17 +335,21 @@ def authenticate_admin_from_db(
 ) -> Optional[dict]:
     """Authenticate admin user strictly from Snowflake ADMIN_USERS table in target schema."""
     target_schema = (schema_name or SF_SCHEMA).strip().upper()
+    u_clean = (username or "").strip()
+    if not u_clean:
+        return None
     try:
         if snowflake_conn and snowflake_conn.is_connected():
             query = f"""
             SELECT * FROM {SF_DATABASE}.{target_schema}.ADMIN_USERS
-            WHERE UPPER(ADMIN_ID) = UPPER(%s) OR UPPER(USERNAME) = UPPER(%s) OR (EMAIL IS NOT NULL AND EMAIL != '' AND LOWER(EMAIL) = LOWER(%s))
+            WHERE UPPER(TRIM(ADMIN_ID)) = UPPER(%s)
+               OR UPPER(TRIM(USERNAME)) = UPPER(%s)
+               OR (EMAIL IS NOT NULL AND TRIM(EMAIL) != '' AND LOWER(TRIM(EMAIL)) = LOWER(%s))
             """
-            results = snowflake_conn.execute_query(query, (username, username, username))
-            if results:
-                admin = results[0]
+            results = snowflake_conn.execute_query(query, (u_clean, u_clean, u_clean))
+            for admin in (results or []):
                 if str(admin.get("STATUS") or "ACTIVE").strip().upper() != "ACTIVE":
-                    return None
+                    continue
                 stored_pwd = (
                     admin.get('PASSWORD_HASH') or
                     admin.get('ADMIN_PASSWORD') or
@@ -374,15 +378,20 @@ def authenticate_user_from_db(
 ) -> Optional[dict]:
     """Authenticate user strictly from Snowflake CTTC_MOCK_USER_DATA table in target schema."""
     target_schema = (schema_name or SF_SCHEMA).strip().upper()
+    u_clean = (username or "").strip()
+    if not u_clean:
+        return None
     try:
         if snowflake_conn and snowflake_conn.is_connected():
             query = f"""
             SELECT * FROM {SF_DATABASE}.{target_schema}.CTTC_MOCK_USER_DATA
-            WHERE UPPER(USER_ID) = UPPER(%s) OR (USER_EMAIL IS NOT NULL AND USER_EMAIL != '' AND LOWER(USER_EMAIL) = LOWER(%s))
+            WHERE UPPER(TRIM(USER_ID)) = UPPER(%s)
+               OR (USER_EMAIL IS NOT NULL AND TRIM(USER_EMAIL) != '' AND LOWER(TRIM(USER_EMAIL)) = LOWER(%s))
             """
-            results = snowflake_conn.execute_query(query, (username, username))
-            if results:
-                user = results[0]
+            results = snowflake_conn.execute_query(query, (u_clean, u_clean))
+            for user in (results or []):
+                if user.get("IS_ACTIVE") is False:
+                    continue
                 stored_pwd = (
                     user.get('PASSWORD_HASH') or
                     user.get('USER_PASSWORD') or
@@ -408,17 +417,20 @@ def authenticate_technician_from_db(
 ) -> Optional[dict]:
     """Authenticate technician strictly from Snowflake CTTC_MOCK_TECHNICIAN_DATA table in target schema."""
     target_schema = (schema_name or SF_SCHEMA).strip().upper()
+    u_clean = (username or "").strip()
+    if not u_clean:
+        return None
     try:
         if snowflake_conn and snowflake_conn.is_connected():
             query = f"""
             SELECT * FROM {SF_DATABASE}.{target_schema}.CTTC_MOCK_TECHNICIAN_DATA
-            WHERE UPPER(TECHNICIAN_ID) = UPPER(%s) OR (EMAIL IS NOT NULL AND EMAIL != '' AND LOWER(EMAIL) = LOWER(%s))
+            WHERE UPPER(TRIM(TECHNICIAN_ID)) = UPPER(%s)
+               OR (EMAIL IS NOT NULL AND TRIM(EMAIL) != '' AND LOWER(TRIM(EMAIL)) = LOWER(%s))
             """
-            results = snowflake_conn.execute_query(query, (username, username))
-            if results:
-                technician = results[0]
+            results = snowflake_conn.execute_query(query, (u_clean, u_clean))
+            for technician in (results or []):
                 if str(technician.get("STATUS") or "ACTIVE").strip().upper() != "ACTIVE":
-                    return None
+                    continue
                 stored_pwd = (
                     technician.get('PASSWORD_HASH') or
                     technician.get('TECHNICIAN_PASSWORD') or
@@ -444,36 +456,49 @@ def _snowflake_cttc_db_auth(
 ) -> Optional[dict]:
     """Verify credentials against Snowflake tenant tables honoring requested role & org isolation."""
     role_l = (requested_role or "user").strip().lower()
-    lookup_order = {
-        "admin": [("admin", authenticate_admin_from_db), ("technician", authenticate_technician_from_db), ("user", authenticate_user_from_db)],
-        "technician": [("technician", authenticate_technician_from_db), ("admin", authenticate_admin_from_db), ("user", authenticate_user_from_db)],
-        "user": [("user", authenticate_user_from_db), ("technician", authenticate_technician_from_db), ("admin", authenticate_admin_from_db)],
-    }.get(role_l, [("user", authenticate_user_from_db)])
+    role_fns = {
+        "admin": authenticate_admin_from_db,
+        "technician": authenticate_technician_from_db,
+        "user": authenticate_user_from_db,
+    }
+    if role_l not in role_fns:
+        return None
 
-    # Resolve org -> schema targets; if caller picked an org on Login, check all active orgs
-    # (or matching orgs first so mismatch produces 403 org-mismatch rather than silent 401).
-    org_targets: List[Tuple[str, str]] = []
+    def _schemas_for_org(oid: str) -> List[Tuple[str, str]]:
+        pairs: List[Tuple[str, str]] = []
+        org_info = control_store.organisations.get(oid)
+        if org_info and org_info.get("status") == "ACTIVE":
+            pairs.append((oid, org_info["schema"]))
+        if oid == "CTTC":
+            legacy_sf = SF_SCHEMA.strip().upper()
+            if legacy_sf and ("CTTC", legacy_sf) not in pairs:
+                pairs.append(("CTTC", legacy_sf))
+        return pairs
+
     selected_clean = (selected_organisation or "").strip().upper()
-    if selected_clean and selected_clean in control_store.organisations:
-        org_info = control_store.organisations[selected_clean]
-        if org_info.get("status") == "ACTIVE":
-            org_targets.append((selected_clean, org_info["schema"]))
-    for oid, org_info in control_store.organisations.items():
-        if org_info.get("status") != "ACTIVE":
-            continue
-        pair = (oid, org_info["schema"])
-        if pair not in org_targets:
-            org_targets.append(pair)
-    if ("CTTC", SF_SCHEMA.strip().upper()) not in org_targets:
-        org_targets.append(("CTTC", SF_SCHEMA.strip().upper()))
+    primary_targets: List[Tuple[str, str]] = _schemas_for_org(selected_clean) if selected_clean else []
+    other_targets: List[Tuple[str, str]] = []
+    for oid in control_store.organisations:
+        for pair in _schemas_for_org(oid):
+            if pair not in primary_targets and pair not in other_targets:
+                other_targets.append(pair)
+    all_targets = primary_targets + other_targets
 
-    for org_id, schema_name in org_targets:
-        for candidate_role, fn in lookup_order:
+    # Pass 1: Look strictly for exact requested role first (prefers selected org schemas before other orgs)
+    requested_fn = role_fns[role_l]
+    for org_id, schema_name in all_targets:
+        matched = requested_fn(username, password, schema_name=schema_name, organisation_id=org_id)
+        if matched:
+            return matched
+
+    # Pass 2: Check other roles to accurately distinguish 403 role_mismatch from 401 invalid credentials
+    for org_id, schema_name in all_targets:
+        for candidate_role, fn in role_fns.items():
+            if candidate_role == role_l:
+                continue
             matched = fn(username, password, schema_name=schema_name, organisation_id=org_id)
             if matched:
-                if candidate_role != role_l:
-                    return {"role_mismatch": True, "actual_role": candidate_role}
-                return matched
+                return {"role_mismatch": True, "actual_role": candidate_role, "organisation_id": org_id}
     return None
 
 control_store.set_db_authenticator(_snowflake_cttc_db_auth)
@@ -913,8 +938,6 @@ def get_all_tickets_realtime(org_id: str = "CTTC", schema_name: Optional[str] = 
     """
     org_clean = (org_id or "CTTC").strip().upper()
     target_schema = (schema_name or ("CTTC" if org_clean == "CTTC" else f"ORG_{org_clean}")).strip().upper()
-    if org_clean == "CTTC" and not schema_name:
-        target_schema = SF_SCHEMA
 
     def is_valid_ticket_num(n: str) -> bool:
         n_clean = str(n).strip()
@@ -1390,7 +1413,7 @@ def get_closed_tickets(
     """Get closed/resolved tickets scoped by TenantContext and subscriber ownership."""
     try:
         if not (snowflake_conn and snowflake_conn.is_connected()):
-            all_rows = [t for t in get_all_tickets_realtime() if ticket_belongs_to_org(t, ctx)]
+            all_rows = [t for t in get_all_tickets_realtime(ctx.organisation_id, ctx.schema) if ticket_belongs_to_org(t, ctx)]
             closed_local = [
                 t for t in all_rows
                 if str(t.get("STATUS") or t.get("status") or "").strip().lower() in ("resolved", "closed", "completed")
@@ -2858,45 +2881,46 @@ def ensure_mttr_columns():
     """
     if not snowflake_conn or not snowflake_conn.is_connected():
         return False
-    statements = [
-        f"ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS RESOLVED_AT TIMESTAMP_NTZ",
-        f"ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS CLOSED_AT TIMESTAMP_NTZ",
-        f"ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS ASSIGNED_AT TIMESTAMP_NTZ",
-        f"ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS ARRIVED_AT TIMESTAMP_NTZ",
-        f"ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS ACKNOWLEDGED_AT TIMESTAMP_NTZ",
-        f"ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS TIME_SPENT_MINUTES NUMBER(8,0)",
-        f"ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS TIME_SPENT VARCHAR(255)",
-        f"ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS CREATED_AT TIMESTAMP_NTZ",
-        f"ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS RESOLVED_AT TIMESTAMP_NTZ",
-        f"ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS CLOSED_AT TIMESTAMP_NTZ",
-        f"ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS ORIGINAL_CREATED_AT TIMESTAMP_NTZ",
-        f"ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS TIME_SPENT_MINUTES NUMBER(8,0)",
-        f"ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS ASSIGNED_AT TIMESTAMP_NTZ",
-        f"ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS ARRIVED_AT TIMESTAMP_NTZ",
-        f"ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS ACKNOWLEDGED_AT TIMESTAMP_NTZ",
-    ]
+    target_schemas = list(dict.fromkeys(["CTTC", "ORG_64SQUARES", SF_SCHEMA.strip().upper()]))
     try:
-        for stmt in statements:
-            try:
-                snowflake_conn.execute_query(stmt)
-            except Exception as e_stmt:
-                # e.g. CTTC_MOCK_CLOSED_TICKETS may not exist yet — non-fatal
-                print(f"Notice: MTTR column migration skipped a statement: {e_stmt}")
-        # Backfill CREATED_AT for legacy rows from the ticket-number date.
-        # Idempotent: only touches rows where CREATED_AT is still NULL.
-        backfill_statements = [
-            f"""UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
-                SET CREATED_AT = TO_TIMESTAMP_NTZ(SUBSTR(TICKETNUMBER, 2, 8), 'YYYYMMDD')
-                WHERE CREATED_AT IS NULL AND REGEXP_LIKE(TICKETNUMBER, '^T[0-9]{{8}}[.][0-9]+$')""",
-            f"""UPDATE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
-                SET CREATED_AT = TO_TIMESTAMP_NTZ(SUBSTR(TICKETNUMBER, 2, 14), 'YYYYMMDDHH24MISS')
-                WHERE CREATED_AT IS NULL AND REGEXP_LIKE(TICKETNUMBER, '^T[0-9]{{14}}$')""",
-        ]
-        for stmt in backfill_statements:
-            try:
-                snowflake_conn.execute_query(stmt)
-            except Exception as e_bf:
-                print(f"Notice: CREATED_AT backfill skipped a statement: {e_bf}")
+        for schema_name in target_schemas:
+            statements = [
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS RESOLVED_AT TIMESTAMP_NTZ",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS CLOSED_AT TIMESTAMP_NTZ",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS ASSIGNED_AT TIMESTAMP_NTZ",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS ARRIVED_AT TIMESTAMP_NTZ",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS ACKNOWLEDGED_AT TIMESTAMP_NTZ",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS TIME_SPENT_MINUTES NUMBER(8,0)",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS TIME_SPENT_HOURS NUMBER(8,2)",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS TIME_SPENT VARCHAR(255)",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS CREATED_AT TIMESTAMP_NTZ",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS RESOLVED_AT TIMESTAMP_NTZ",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS CLOSED_AT TIMESTAMP_NTZ",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS ORIGINAL_CREATED_AT TIMESTAMP_NTZ",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS TIME_SPENT_MINUTES NUMBER(8,0)",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS TIME_SPENT_HOURS NUMBER(8,2)",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS ASSIGNED_AT TIMESTAMP_NTZ",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS ARRIVED_AT TIMESTAMP_NTZ",
+                f"ALTER TABLE {SF_DATABASE}.{schema_name}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS ACKNOWLEDGED_AT TIMESTAMP_NTZ",
+            ]
+            for stmt in statements:
+                try:
+                    snowflake_conn.execute_query(stmt)
+                except Exception as e_stmt:
+                    print(f"Notice: MTTR column migration skipped ({schema_name}): {e_stmt}")
+            backfill_statements = [
+                f"""UPDATE {SF_DATABASE}.{schema_name}.CTTC_MOCK_TICKETS
+                    SET CREATED_AT = TO_TIMESTAMP_NTZ(SUBSTR(TICKETNUMBER, 2, 8), 'YYYYMMDD')
+                    WHERE CREATED_AT IS NULL AND REGEXP_LIKE(TICKETNUMBER, '^T[0-9]{{8}}[.][0-9]+$')""",
+                f"""UPDATE {SF_DATABASE}.{schema_name}.CTTC_MOCK_TICKETS
+                    SET CREATED_AT = TO_TIMESTAMP_NTZ(SUBSTR(TICKETNUMBER, 2, 14), 'YYYYMMDDHH24MISS')
+                    WHERE CREATED_AT IS NULL AND REGEXP_LIKE(TICKETNUMBER, '^T[0-9]{{14}}$')""",
+            ]
+            for stmt in backfill_statements:
+                try:
+                    snowflake_conn.execute_query(stmt)
+                except Exception as e_bf:
+                    print(f"Notice: CREATED_AT backfill skipped ({schema_name}): {e_bf}")
         return True
     except Exception as e:
         print(f"Error ensuring MTTR columns: {e}")
@@ -3217,68 +3241,42 @@ def open_sla_status(open_rows: List[dict], now: datetime) -> dict:
 
 def ensure_technician_id_column():
     """
-    Ensure TECHNICIAN_ID column exists in both TICKETS and CTTC_MOCK_CLOSED_TICKETS tables
+    Ensure TECHNICIAN_ID column exists in CTTC_MOCK_TICKETS and CTTC_MOCK_CLOSED_TICKETS
+    across CTTC, ORG_64SQUARES, and legacy SF_SCHEMA schemas.
     """
     if not snowflake_conn or not snowflake_conn.is_connected():
         return False
 
     try:
         cursor = snowflake_conn.conn.cursor()
+        target_schemas = list(dict.fromkeys(["CTTC", "ORG_64SQUARES", SF_SCHEMA.strip().upper()]))
 
-        # Check and add TECHNICIAN_ID column to TICKETS table
-        check_tickets_column_query = """
-        SELECT COUNT(*)
-        FROM INFORMATION_SCHEMA.COLUMNS
-        WHERE TABLE_SCHEMA = 'PUBLIC'
-        AND TABLE_NAME = 'TICKETS'
-        AND COLUMN_NAME = 'TECHNICIAN_ID'
-        """
-        cursor.execute(check_tickets_column_query)
-        tickets_column_exists = cursor.fetchone()[0] > 0
+        for schema_name in target_schemas:
+            for table_name in ("CTTC_MOCK_TICKETS", "CTTC_MOCK_CLOSED_TICKETS"):
+                cursor.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM INFORMATION_SCHEMA.TABLES
+                    WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
+                    """,
+                    (schema_name, table_name),
+                )
+                if not cursor.fetchone()[0]:
+                    continue
 
-        if not tickets_column_exists:
-            # Add TECHNICIAN_ID column to TICKETS
-            alter_tickets_query = f"""
-            ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS
-            ADD COLUMN TECHNICIAN_ID VARCHAR(50)
-            """
-            cursor.execute(alter_tickets_query)
-            print("✅ Added TECHNICIAN_ID column to TICKETS table")
-        else:
-            print("✅ TECHNICIAN_ID column already exists in TICKETS table")
-
-        # Check if CTTC_MOCK_CLOSED_TICKETS table exists and has TECHNICIAN_ID column
-        check_closed_table_query = """
-        SELECT COUNT(*)
-        FROM INFORMATION_SCHEMA.TABLES
-        WHERE TABLE_SCHEMA = 'PUBLIC'
-        AND TABLE_NAME = 'CTTC_MOCK_CLOSED_TICKETS'
-        """
-        cursor.execute(check_closed_table_query)
-        closed_table_exists = cursor.fetchone()[0] > 0
-
-        if closed_table_exists:
-            # Check if TECHNICIAN_ID column exists in CTTC_MOCK_CLOSED_TICKETS
-            check_closed_column_query = """
-            SELECT COUNT(*)
-            FROM INFORMATION_SCHEMA.COLUMNS
-            WHERE TABLE_SCHEMA = 'PUBLIC'
-            AND TABLE_NAME = 'CTTC_MOCK_CLOSED_TICKETS'
-            AND COLUMN_NAME = 'TECHNICIAN_ID'
-            """
-            cursor.execute(check_closed_column_query)
-            closed_column_exists = cursor.fetchone()[0] > 0
-
-            if not closed_column_exists:
-                # Add TECHNICIAN_ID column to CTTC_MOCK_CLOSED_TICKETS
-                alter_closed_query = f"""
-                ALTER TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_CLOSED_TICKETS
-                ADD COLUMN TECHNICIAN_ID VARCHAR(50)
-                """
-                cursor.execute(alter_closed_query)
-                print("✅ Added TECHNICIAN_ID column to CTTC_MOCK_CLOSED_TICKETS table")
-            else:
-                print("✅ TECHNICIAN_ID column already exists in CTTC_MOCK_CLOSED_TICKETS table")
+                cursor.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM INFORMATION_SCHEMA.COLUMNS
+                    WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND COLUMN_NAME = 'TECHNICIAN_ID'
+                    """,
+                    (schema_name, table_name),
+                )
+                if not cursor.fetchone()[0]:
+                    cursor.execute(
+                        f"ALTER TABLE {SF_DATABASE}.{schema_name}.{table_name} ADD COLUMN TECHNICIAN_ID VARCHAR(50)"
+                    )
+                    print(f"✅ Added TECHNICIAN_ID column to {schema_name}.{table_name}")
 
         cursor.close()
         return True
@@ -3777,8 +3775,8 @@ def get_table_structure(ctx: TenantContext = Depends(_require_admin_ctx)):
         if not snowflake_conn:
             return {"error": "Database connection not available"}
 
-        # Check if TICKETS table exists and get its structure
-        describe_query = f"DESCRIBE TABLE {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS"
+        # Check if TICKETS table exists in caller's schema and get its structure
+        describe_query = f"DESCRIBE TABLE {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS"
         result = snowflake_conn.execute_query(describe_query)
         return {"table_structure": result}
     except Exception as e:
@@ -3788,7 +3786,7 @@ def get_table_structure(ctx: TenantContext = Depends(_require_admin_ctx)):
                 return {"error": "Database connection not available for table creation"}
 
             create_table_query = f"""
-                CREATE TABLE IF NOT EXISTS {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TICKETS (
+                CREATE TABLE IF NOT EXISTS {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS (
                     TICKETNUMBER VARCHAR(50) PRIMARY KEY,
                     TITLE VARCHAR(500),
                     DESCRIPTION TEXT,
@@ -4520,7 +4518,7 @@ async def get_admin_users(role: Optional[str] = None, ctx: TenantContext = Depen
                             "last_ticket_date": None
                         })
             except Exception as e:
-                logger.error(f"Error querying {SF_DATABASE}.{SF_SCHEMA}.ADMIN_USERS: {e}")
+                logger.error(f"Error querying {SF_DATABASE}.{ctx.schema}.ADMIN_USERS: {e}")
 
     # 1. Direct query from Snowflake caller's org schema
     if not db_users and snowflake_conn and snowflake_conn.is_connected():
@@ -4552,7 +4550,7 @@ async def get_admin_users(role: Optional[str] = None, ctx: TenantContext = Depen
                             "last_ticket_date": None
                         })
         except Exception as e:
-            logger.error(f"Error querying {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_USER_DATA: {e}")
+            logger.error(f"Error querying {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_USER_DATA: {e}")
 
     # Fallback: CTTC may use legacy ADMIN_USERS_STORE; other orgs strictly read their own ControlSessionStore members
     if not db_users:
@@ -4592,7 +4590,7 @@ async def get_admin_users(role: Optional[str] = None, ctx: TenantContext = Depen
     all_tickets = []
     if snowflake_conn and snowflake_conn.is_connected():
         try:
-            all_tickets = snowflake_conn.execute_query(f"SELECT TICKETNUMBER, USEREMAIL, USER_ID, STATUS, CREATED_AT FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER IS NOT NULL") or []
+            all_tickets = snowflake_conn.execute_query(f"SELECT TICKETNUMBER, USEREMAIL, USERID, STATUS, CREATED_AT FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER IS NOT NULL") or []
         except Exception as e:
             logger.warning(f"Could not load tickets for user mapping: {e}")
 
@@ -4611,7 +4609,7 @@ async def get_admin_users(role: Optional[str] = None, ctx: TenantContext = Depen
 
         for t in all_tickets:
             t_email = str(t.get("USEREMAIL") or t.get("user_email") or "").lower().strip()
-            t_user = str(t.get("USER_ID") or t.get("user_id") or t.get("requester_name") or "").lower().strip()
+            t_user = str(t.get("USERID") or t.get("USER_ID") or t.get("user_id") or t.get("requester_name") or "").lower().strip()
             t_status = str(t.get("STATUS") or t.get("status") or "").lower().strip()
             t_date = t.get("CREATED_AT") or t.get("created_at")
 
@@ -4648,7 +4646,7 @@ async def get_enterprise_admin_users(ctx: TenantContext = Depends(_require_admin
                         "created_at": row.get("CREATED_AT") or ""
                     })
         except Exception as e:
-            logger.error(f"Error querying {SF_DATABASE}.{SF_SCHEMA}.ADMIN_USERS: {e}")
+            logger.error(f"Error querying {SF_DATABASE}.{ctx.schema}.ADMIN_USERS: {e}")
 
     # Fallback strictly scoped by organisation (non-CTTC never reads CTTC CSV)
     if not admin_users and ctx.organisation_id == "CTTC":
@@ -4905,7 +4903,7 @@ async def get_admin_technicians(ctx: TenantContext = Depends(_require_admin_ctx)
                     "resolved_tickets_count": 0,
                 })
         except Exception as e:
-            logger.error(f"Error querying {SF_DATABASE}.{SF_SCHEMA}.CTTC_MOCK_TECHNICIAN_DATA: {e}")
+            logger.error(f"Error querying {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA: {e}")
 
     if not db_techs:
         if ctx.organisation_id == "CTTC":
