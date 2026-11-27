@@ -254,10 +254,10 @@ export class ApiError extends Error {
     this.data = data;
   }
 
-  isAuthError()    { return this.status === 401 || this.status === 403; }
-  isNetworkError() { return this.status === 0   || this.status === 408; }
-  isServerError()  { return this.status >= 500; }
-  isClientError()  { return this.status >= 400 && this.status < 500; }
+  isAuthError() { return this.status === 401 || this.status === 403; }
+  isNetworkError() { return this.status === 0 || this.status === 408; }
+  isServerError() { return this.status >= 500; }
+  isClientError() { return this.status >= 400 && this.status < 500; }
 }
 
 // ─── Singleton ────────────────────────────────────────────────────────────────
