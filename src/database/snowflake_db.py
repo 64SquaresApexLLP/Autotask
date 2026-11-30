@@ -5,6 +5,7 @@ Business logic has been moved to appropriate agent files.
 """
 
 import os
+import threading
 import snowflake.connector
 import re
 import json
@@ -88,6 +89,7 @@ class SnowflakeConnection:
         self.sf_private_key_file = resolve_private_key_path(sf_private_key_file)
         self.sf_private_key_pwd = sf_private_key_pwd or os.getenv('SF_PRIVATE_KEY_PWD') or os.getenv('SNOWFLAKE_PRIVATE_KEY_PWD') or None
         self.conn = None
+        self._reconnect_lock = threading.Lock()
 
         self._connect_to_snowflake()
 
@@ -133,6 +135,8 @@ class SnowflakeConnection:
                 # All timestamps are stored and compared in UTC, whatever the
                 # account/user TIMEZONE default is (Snowflake's is America/Los_Angeles).
                 'session_parameters': {'TIMEZONE': 'UTC'},
+                # Keep Snowflake master session alive across idle periods (>4h)
+                'client_session_keep_alive': True,
             }
 
             if use_keypair:
@@ -184,48 +188,85 @@ class SnowflakeConnection:
 
             self.conn = None
 
+    def _can_auto_reconnect(self) -> bool:
+        auth = (self.sf_authenticator or '').strip().lower()
+        return auth != 'externalbrowser'
+
     def reconnect(self):
-        """Reconnect to Snowflake using SSO authentication."""
+        """Thread-safe reconnect to Snowflake."""
+        with self._reconnect_lock:
+            if self.conn:
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+                self.conn = None
+            self._connect_to_snowflake()
+            return self.conn is not None
+
+    def is_connected(self, auto_reconnect: bool = True) -> bool:
+        """Check if the connection is still active, auto-reconnecting if session expired."""
         if self.conn:
             try:
-                self.conn.close()
-            except:
+                with self.conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                return True
+            except Exception:
                 pass
-        self._connect_to_snowflake()
-        return self.conn is not None
+        if auto_reconnect and self._can_auto_reconnect():
+            print("[INFO] Snowflake session inactive/expired; attempting automatic reconnect...")
+            if self.reconnect() and self.conn:
+                try:
+                    with self.conn.cursor() as cur:
+                        cur.execute("SELECT 1")
+                    return True
+                except Exception:
+                    return False
+        return False
 
-    def is_connected(self) -> bool:
-        """Check if the connection is still active."""
-        if not self.conn:
-            return False
-        try:
-            self.conn.cursor().execute("SELECT 1")
-            return True
-        except:
-            return False
+    @staticmethod
+    def _is_connection_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return any(
+            token in msg
+            for token in (
+                "390114",
+                "08003",
+                "250001",
+                "authentication token has expired",
+                "connection is closed",
+                "connection aborted",
+                "connection reset",
+                "unexpected eof",
+                "broken pipe",
+                "session no longer exists",
+            )
+        )
 
     def execute_query(self, query: str, params: Optional[tuple] = None) -> List[Dict]:
         """
         Executes a SQL query on Snowflake and returns the results.
-
-        Args:
-            query (str): The SQL query string
-            params (tuple, optional): Parameters to pass to the query
-
-        Returns:
-            list: A list of dictionaries, where each dictionary represents a row
+        Automatically reconnects and retries once if the Snowflake session expired or dropped.
         """
+        if not self.conn and self._can_auto_reconnect():
+            self.reconnect()
         if not self.conn:
             print("Not connected to Snowflake. Please check connection.")
             return []
 
-        try:
-            with self.conn.cursor(snowflake.connector.DictCursor) as cur:
-                cur.execute(query, params)
-                return cur.fetchall()
-        except Exception as e:
-            print(f"Error executing Snowflake query: {e}")
-            return []
+        for attempt in range(2):
+            try:
+                with self.conn.cursor(snowflake.connector.DictCursor) as cur:
+                    cur.execute(query, params)
+                    return cur.fetchall()
+            except Exception as e:
+                if attempt == 0 and self._can_auto_reconnect() and self._is_connection_error(e):
+                    print(f"[INFO] Snowflake connection lost ({e}); reconnecting and retrying query...")
+                    if self.reconnect():
+                        continue
+                print(f"Error executing Snowflake query: {e}")
+                return []
+        return []
 
     def call_cortex_llm(self, prompt_text: str, model: str = 'llama3.1-70b', expect_json: bool = True):
         """
