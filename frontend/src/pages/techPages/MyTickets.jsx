@@ -66,6 +66,7 @@ const MyTickets = () => {
       // Get all tickets and filter for current technician
       const allTickets = await ticketService.getAllTickets({ limit: 300 });
       const currentUserId = (user?.username || '').trim().toLowerCase();
+      const currentRoleEntityId = (user?.role_entity_id || '').trim().toLowerCase();
       const currentUserEmail = (user?.email || '').trim().toLowerCase();
       const currentFullName = (user?.full_name || '').trim().toLowerCase();
 
@@ -76,6 +77,7 @@ const MyTickets = () => {
 
         return (
           (currentUserId && (assignedTech === currentUserId || technicianId === currentUserId)) ||
+          (currentRoleEntityId && (assignedTech === currentRoleEntityId || technicianId === currentRoleEntityId)) ||
           (currentUserEmail && (technicianEmail === currentUserEmail || assignedTech === currentUserEmail)) ||
           (currentFullName && (assignedTech === currentFullName || assignedTech.includes(currentFullName)))
         );
@@ -111,7 +113,12 @@ const MyTickets = () => {
       ticket.id?.toLowerCase().includes(searchTerm.toLowerCase()) ||
       ticket.requester_name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
       ticket.user_email?.toLowerCase().includes(searchTerm.toLowerCase());
-    const matchesStatus = statusFilter === "all" || ticket.status?.toLowerCase() === statusFilter.toLowerCase();
+    const normalizedStatus = (ticket.status || '').trim().toLowerCase();
+    const matchesStatus =
+      statusFilter === "all" ||
+      normalizedStatus === statusFilter.toLowerCase() ||
+      (statusFilter.toLowerCase() === "open" && (normalizedStatus === "new" || normalizedStatus === "assigned")) ||
+      (statusFilter.toLowerCase() === "in-progress" && normalizedStatus === "in progress");
     const matchesPriority = priorityFilter === "all" || ticket.priority?.toLowerCase() === priorityFilter.toLowerCase();
     
     // Dynamic Category match

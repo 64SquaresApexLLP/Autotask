@@ -3463,18 +3463,30 @@ def create_ticket(request: TicketCreateRequest, http_request: Request, ctx: Tena
             request.phone_number or ""  # PHONENUMBER from request
         )
 
-        # Attempt Snowflake insertion if connected, otherwise save to local storage
-        if snowflake_conn and snowflake_conn.is_connected():
+        # Persist ticket to Snowflake using a direct cursor (execute_query swallows SQL errors)
+        if not snowflake_conn or not snowflake_conn.is_connected():
+            if snowflake_conn:
+                snowflake_conn.reconnect()
+        if not (snowflake_conn and snowflake_conn.is_connected()):
+            raise HTTPException(
+                status_code=503,
+                detail="Snowflake database connection is unavailable; ticket was not saved."
+            )
+        try:
+            # Make sure timestamp columns exist before inserting (idempotent)
             try:
-                # Make sure timestamp columns exist before inserting (idempotent)
-                try:
-                    ensure_mttr_columns()
-                except Exception:
-                    pass
-                snowflake_conn.execute_query(insert_query, params)
-                print(f"✅ Ticket {ticket_number} successfully inserted into database")
-            except Exception as e_insert:
-                print(f"⚠️ Snowflake insert query failed: {e_insert}")
+                ensure_mttr_columns()
+            except Exception:
+                pass
+            with snowflake_conn.conn.cursor() as cur_insert:
+                cur_insert.execute(insert_query, params)
+            print(f"✅ Ticket {ticket_number} successfully inserted into {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS")
+        except Exception as e_insert:
+            print(f"❌ Snowflake insert query failed: {e_insert}")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to save ticket to Snowflake ({ctx.schema}): {str(e_insert)}"
+            )
 
         # Always save to local data files ONLY for CTTC
         if ctx.organisation_id == "CTTC":

@@ -33,11 +33,12 @@ const TechnicianDashboard = () => {
       setError('');
 
       const currentUserId = (user?.username || '').trim().toLowerCase();
+      const currentRoleEntityId = (user?.role_entity_id || '').trim().toLowerCase();
       const currentUserEmail = (user?.email || '').trim().toLowerCase();
 
       // Load all tickets, statistics, and technicians
       const [allTickets, statistics, technicians] = await Promise.all([
-        ticketService.getAllTickets(),
+        ticketService.getAllTickets({ limit: 300 }),
         ticketService.getTicketStatistics().catch(() => null),
         technicianService.getAllTechnicians().catch(() => [])
       ]);
@@ -52,6 +53,7 @@ const TechnicianDashboard = () => {
 
         return (
           (currentUserId && (assignedTech === currentUserId || technicianId === currentUserId)) ||
+          (currentRoleEntityId && (assignedTech === currentRoleEntityId || technicianId === currentRoleEntityId)) ||
           (currentUserEmail && (technicianEmail === currentUserEmail || assignedTech === currentUserEmail)) ||
           (currentFullName && (assignedTech === currentFullName || assignedTech.includes(currentFullName)))
         );
