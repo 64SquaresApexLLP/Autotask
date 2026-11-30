@@ -292,7 +292,8 @@ def ensure_v3_snowflake_bootstrap(
                     f"SELECT DISTINCT TABLE_SCHEMA, TABLE_NAME "
                     f"FROM {db_clean}.INFORMATION_SCHEMA.COLUMNS "
                     "WHERE TABLE_SCHEMA IN ('CONTROL', 'ORG_64SQUARES', 'CTTC') "
-                    "  AND COLUMN_DEFAULT ILIKE '%CONVERT_TIMEZONE%'"
+                    "  AND COLUMN_DEFAULT ILIKE '%CONVERT_TIMEZONE%' "
+                    "  AND COLUMN_DEFAULT NOT ILIKE '%AS TIMESTAMP_NTZ%'"
                 )
                 bad_tables = cur.fetchall() or []
                 for row in bad_tables:
