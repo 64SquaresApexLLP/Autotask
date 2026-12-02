@@ -173,6 +173,84 @@ export const ticketService = {
   },
 
   /**
+   * LKB workflow: QA escalates ticket to AI-selected Developer
+   */
+  async escalateToDev(ticketId, qaNotes = '') {
+    return await apiService.post(`/tickets/${ticketId}/escalate-to-dev`, {
+      qa_notes: qaNotes
+    });
+  },
+
+  /**
+   * LKB only: Upload screenshots or relevant files to a ticket
+   */
+  async uploadAttachments(ticketId, files) {
+    if (!files || files.length === 0) return { uploaded: [] };
+    const formData = new FormData();
+    Array.from(files).forEach((file) => formData.append('files', file));
+    const token = apiService.getAuthToken();
+    const headers = token ? { Authorization: `Bearer ${token}` } : {};
+    const res = await fetch(`${apiService.baseURL}/tickets/${encodeURIComponent(ticketId)}/attachments`, {
+      method: 'POST',
+      headers,
+      body: formData,
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || `Failed to upload attachments (${res.status})`);
+    }
+    return await res.json();
+  },
+
+  /**
+   * LKB only: List attachments for a ticket
+   */
+  async getAttachments(ticketId) {
+    return await apiService.get(`/tickets/${encodeURIComponent(ticketId)}/attachments`);
+  },
+
+  /**
+   * LKB only: Fetch an attachment as an authenticated Blob URL for inline image previews
+   */
+  async fetchAttachmentBlobUrl(ticketId, attachmentId) {
+    const token = apiService.getAuthToken();
+    const headers = token ? { Authorization: `Bearer ${token}` } : {};
+    const res = await fetch(
+      `${apiService.baseURL}/tickets/${encodeURIComponent(ticketId)}/attachments/${encodeURIComponent(attachmentId)}`,
+      { headers }
+    );
+    if (!res.ok) throw new Error('Failed to load attachment preview');
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  },
+
+  /**
+   * LKB only: Download or open an attachment in a new tab with auth header
+   */
+  async openAttachment(ticketId, attachmentId, filename = 'attachment', mimeType = '') {
+    const token = apiService.getAuthToken();
+    const headers = token ? { Authorization: `Bearer ${token}` } : {};
+    const res = await fetch(
+      `${apiService.baseURL}/tickets/${encodeURIComponent(ticketId)}/attachments/${encodeURIComponent(attachmentId)}`,
+      { headers }
+    );
+    if (!res.ok) throw new Error('Failed to load attachment');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    if (mimeType.startsWith('image/') || mimeType === 'application/pdf') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    } else {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    }
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  },
+
+  /**
    * Assign ticket to technician
    */
   async assignTicket(ticketId, technicianId) {

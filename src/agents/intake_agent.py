@@ -368,11 +368,11 @@ class IntakeClassificationAgent:
         except Exception as e:
             return self._is_ticket_unique_locally(ticket_number)
 
-    def extract_metadata(self, title: str, description: str, model: str = 'llama3.1-70b') -> Optional[Dict]:
+    def extract_metadata(self, title: str, description: str, model: str = 'llama3.1-70b', org_id: str = 'CTTC') -> Optional[Dict]:
         """
         Extracts structured metadata from the ticket title and description using LLM.
         """
-        return self.ai_processor.extract_metadata(title, description, model)
+        return self.ai_processor.extract_metadata(title, description, model, org_id=org_id)
 
     def find_similar_tickets(self, title: str, description: str, extracted_metadata: Dict, tenant_context=None) -> List[Dict]:
         """
@@ -610,14 +610,16 @@ class IntakeClassificationAgent:
 
     def generate_resolution_note(self, ticket_data: Dict, classified_data: Dict,
                                extracted_metadata: Dict, ticket_number: str = "",
-                               similar_tickets: Optional[List[Dict]] = None) -> str:
+                               similar_tickets: Optional[List[Dict]] = None,
+                               org_id: str = "CTTC") -> str:
         """
         Generates a resolution note via the ResolutionAgent (Cortex LLM with
         retry logic and template fallback).
         """
         return self.resolution_agent.generate_resolution(
             ticket_data, classified_data, extracted_metadata, ticket_number,
-            similar_tickets=similar_tickets
+            similar_tickets=similar_tickets,
+            org_id=org_id,
         )
 
     def process_new_ticket(self, ticket_name: str, ticket_description: str, ticket_title: str,
@@ -664,7 +666,7 @@ class IntakeClassificationAgent:
         )
 
         # Extract metadata
-        extracted_metadata = self.extract_metadata(ticket_title, ticket_description, model=extract_model)
+        extracted_metadata = self.extract_metadata(ticket_title, ticket_description, model=extract_model, org_id=org_id)
         if not extracted_metadata:
             print("Failed to extract metadata. Aborting ticket processing.")
             return None
@@ -701,7 +703,10 @@ class IntakeClassificationAgent:
 
         # Generate resolution note
         print("\n--- Generating Resolution Note ---")
-        resolution_note = self.generate_resolution_note(new_ticket_raw, classified_data, extracted_metadata, ticket_number=ticket_number, similar_tickets=similar_tickets)
+        resolution_note = self.generate_resolution_note(
+            new_ticket_raw, classified_data, extracted_metadata,
+            ticket_number=ticket_number, similar_tickets=similar_tickets, org_id=org_id
+        )
         print("Generated Resolution Note:")
         try:
             print(resolution_note)

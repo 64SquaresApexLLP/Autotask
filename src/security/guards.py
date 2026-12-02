@@ -274,14 +274,35 @@ def ticket_belongs_to_org(ticket: Dict[str, Any], ctx: TenantContext) -> bool:
     return rec_org == ctx.organisation_id
 
 
+def _extract_lkb_developer_responses(resolution_text: Optional[str]) -> str:
+    """Return ONLY explicit [Developer Response] lines for LKB clients; hide all AI-generated solutions."""
+    raw = str(resolution_text or "").strip()
+    if not raw:
+        return ""
+    lines = [line.strip() for line in raw.splitlines() if "[Developer Response]" in line]
+    if not lines:
+        return ""
+    cleaned = [line.replace("[Developer Response]", "").strip() for line in lines]
+    return "\n".join(cleaned)
+
+
 def sanitize_ticket_for_context(ticket: Dict[str, Any], ctx: TenantContext) -> Dict[str, Any]:
-    """Filter resolution notes for subscriber roles before returning API responses."""
+    """Filter resolution notes for client/subscriber roles before returning API responses.
+    - LKB (64_SQUARES) clients: AI-generated solutions are internal-only; expose ONLY explicit developer responses.
+    - CTTC subscribers: preserve existing two-tier subscriber-safe filtering unchanged.
+    """
     copy_t = dict(ticket)
     if ctx.role.lower() == "user":
-        if "RESOLUTION" in copy_t and copy_t["RESOLUTION"]:
-            copy_t["RESOLUTION"] = filter_resolution_for_role(copy_t["RESOLUTION"], role="user")
-        if "resolution" in copy_t and copy_t["resolution"]:
-            copy_t["resolution"] = filter_resolution_for_role(copy_t["resolution"], role="user")
+        if ctx.organisation_id == "64_SQUARES":
+            if "RESOLUTION" in copy_t:
+                copy_t["RESOLUTION"] = _extract_lkb_developer_responses(copy_t.get("RESOLUTION"))
+            if "resolution" in copy_t:
+                copy_t["resolution"] = _extract_lkb_developer_responses(copy_t.get("resolution"))
+        else:
+            if "RESOLUTION" in copy_t and copy_t["RESOLUTION"]:
+                copy_t["RESOLUTION"] = filter_resolution_for_role(copy_t["RESOLUTION"], role="user")
+            if "resolution" in copy_t and copy_t["resolution"]:
+                copy_t["resolution"] = filter_resolution_for_role(copy_t["resolution"], role="user")
     return copy_t
 
 

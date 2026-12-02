@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
-import { UserCheck, Wrench, ShieldAlert } from 'lucide-react';
+import { UserCheck, Wrench, Code2, ShieldAlert } from 'lucide-react';
 import { parseResolutionContent } from '../utils/resolutionParser';
+import useAuth from '../hooks/useAuth';
+import { getOrgLabels } from '../utils/orgLabels';
 
 const ResolutionView = ({
   resolution,
@@ -9,6 +11,9 @@ const ResolutionView = ({
   compact = false,
   className = ''
 }) => {
+  const { user } = useAuth();
+  const orgLabels = getOrgLabels(user);
+  const StaffIcon = orgLabels.isLkb ? Code2 : Wrench;
   const [activeTab, setActiveTab] = useState(initialTab);
 
   if (!resolution) {
@@ -19,7 +24,7 @@ const ResolutionView = ({
     );
   }
 
-  const { subscriber, technician, safety } = parseResolutionContent(resolution);
+  const { subscriber, technician, safety } = parseResolutionContent(resolution, orgLabels.isLkb);
 
   return (
     <div className={`space-y-3.5 ${className}`}>
@@ -51,7 +56,7 @@ const ResolutionView = ({
               }`}
             >
               <UserCheck className="w-3.5 h-3.5 text-emerald-600" />
-              Subscriber View
+              {orgLabels.userRole} View
             </button>
             <button
               type="button"
@@ -62,23 +67,23 @@ const ResolutionView = ({
                   : 'text-gray-600 hover:text-blue-700'
               }`}
             >
-              <Wrench className="w-3.5 h-3.5 text-[#00ABE4]" />
-              Technician View
+              <StaffIcon className="w-3.5 h-3.5 text-[#00ABE4]" />
+              {orgLabels.staffRole} View
             </button>
           </div>
         </div>
       )}
 
-      {/* 1. Subscriber Self-Service Resolution Card */}
+      {/* 1. User / Subscriber Self-Service Resolution Card */}
       {(activeTab === 'all' || activeTab === 'subscriber') && subscriber && (
         <div className="bg-emerald-50/60 rounded-lg border border-emerald-200 p-3.5 sm:p-4 shadow-sm transition-all">
           <div className="flex items-center justify-between mb-2">
             <div className="flex items-center gap-2 text-emerald-900 font-bold text-sm">
               <UserCheck className="w-4 h-4 text-emerald-600 flex-shrink-0" />
-              <span>Subscriber Self-Service Guidance</span>
+              <span>{orgLabels.userRole} Self-Service Guidance</span>
             </div>
             <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300/60">
-              Customer Safe Actions
+              {orgLabels.isLkb ? 'User Actions' : 'Customer Safe Actions'}
             </span>
           </div>
           <div className="text-xs md:text-sm text-emerald-950 leading-relaxed whitespace-pre-line font-sans pl-0.5">
@@ -87,13 +92,13 @@ const ResolutionView = ({
         </div>
       )}
 
-      {/* 2. Technician Field Remediation Card */}
+      {/* 2. Developer / Technician Remediation Card */}
       {(activeTab === 'all' || activeTab === 'technician') && technician && (
         <div className="bg-white rounded-lg border border-blue-200 p-3.5 sm:p-4 shadow-sm transition-all">
           <div className="flex items-center justify-between mb-2">
             <div className="flex items-center gap-2 text-blue-900 font-bold text-sm">
-              <Wrench className="w-4 h-4 text-[#00ABE4] flex-shrink-0" />
-              <span>Technician Field Remediation Protocol</span>
+              <StaffIcon className="w-4 h-4 text-[#00ABE4] flex-shrink-0" />
+              <span>{orgLabels.isLkb ? 'Developer Engineering Remediation (Matterhorn & Ontologics)' : 'Technician Field Remediation Protocol'}</span>
             </div>
             <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
               Engineering Action Plan
@@ -105,12 +110,12 @@ const ResolutionView = ({
         </div>
       )}
 
-      {/* 3. Mandatory Safety Precautions Callout */}
+      {/* 3. Mandatory Safety / Deployment Checklist Callout */}
       {safety && (
         <div className="bg-amber-50/90 border-l-4 border-amber-500 rounded-r-lg p-3.5 sm:p-4 shadow-sm">
           <div className="flex items-center gap-2 mb-1.5 text-amber-900 font-bold text-sm">
             <ShieldAlert className="w-4 h-4 text-amber-600 flex-shrink-0" />
-            <span>MANDATORY SAFETY PRECAUTIONS</span>
+            <span>{orgLabels.isLkb ? 'DEPLOYMENT & DATA SAFETY CHECKLIST' : 'MANDATORY SAFETY PRECAUTIONS'}</span>
           </div>
           <div className="text-xs md:text-sm text-amber-900 leading-relaxed whitespace-pre-line font-medium pl-0.5">
             {safety}

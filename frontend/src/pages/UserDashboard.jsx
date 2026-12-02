@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { FileText, Plus, Clock, CheckCircle, ChevronUp, Loader2, Eye, Sparkles, User, Phone, Mail, Calendar } from 'lucide-react';
+import { FileText, Plus, Clock, CheckCircle, ChevronUp, Loader2, Eye, Sparkles, User, Phone, Mail, Calendar, Paperclip, X } from 'lucide-react';
 import Header from '../components/Header';
 import Sidebar from '../components/Sidebar';
 import AiPipelineModal from '../components/AiPipelineModal.jsx';
@@ -8,10 +8,13 @@ import { ticketService } from '../services/ticketService.js';
 import { ApiError } from '../services/api.js';
 import useAuth from '../hooks/useAuth';
 import { calculateTicketSla } from '../components/MttrCard';
+import { getOrgLabels } from '../utils/orgLabels.js';
 
 const UserDashboard = () => {
   const { user } = useAuth();
+  const orgLabels = getOrgLabels(user);
   const [tickets, setTickets] = useState([]);
+  const [selectedFiles, setSelectedFiles] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -127,7 +130,16 @@ const UserDashboard = () => {
       // loading state until this resolves, then renders the actual
       // extraction/classification/resolution/assignment output it returns.
       const created = await ticketService.createTicket(ticketData);
+      if (orgLabels.isLkb && selectedFiles.length > 0 && created?.id) {
+        try {
+          await ticketService.uploadAttachments(created.id, selectedFiles);
+        } catch (uploadErr) {
+          console.warn('Attachment upload warning:', uploadErr);
+          setError(`Ticket ${created.id} created, but attachment upload failed: ${uploadErr.message}`);
+        }
+      }
       setAiPipelineResult(created);
+      setSelectedFiles([]);
 
       // Reset form now; the AI pipeline modal stays up until the user closes it
       setFormData({
@@ -368,6 +380,50 @@ const UserDashboard = () => {
                       required
                     />
                   </div>
+
+                  {orgLabels.isLkb && (
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-2 flex items-center gap-1.5">
+                        <Paperclip className="w-4 h-4 text-[#00ABE4]" />
+                        <span>Attach Screenshots or Supporting Files <span className="text-gray-400 font-normal">(optional — PNG, JPG, WEBP, PDF, TXT, CSV up to 10MB)</span></span>
+                      </label>
+                      <input
+                        type="file"
+                        multiple
+                        accept=".png,.jpg,.jpeg,.webp,.bmp,.tiff,.pdf,.txt,.csv"
+                        onChange={(e) => {
+                          const picked = Array.from(e.target.files || []);
+                          if (picked.length > 0) {
+                            setSelectedFiles((prev) => [...prev, ...picked]);
+                          }
+                          e.target.value = '';
+                        }}
+                        className="block w-full text-sm text-gray-600 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-[#E9F1FA] file:text-[#00ABE4] hover:file:bg-blue-100 border border-dashed border-gray-300 rounded-lg p-2.5 cursor-pointer"
+                      />
+                      {selectedFiles.length > 0 && (
+                        <div className="mt-2.5 flex flex-wrap gap-2">
+                          {selectedFiles.map((file, idx) => (
+                            <span
+                              key={`${file.name}-${idx}`}
+                              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-blue-50 text-blue-800 border border-blue-200"
+                            >
+                              <Paperclip className="w-3 h-3" />
+                              <span className="max-w-[200px] truncate">{file.name}</span>
+                              <span className="text-blue-500">({Math.max(1, Math.round(file.size / 1024))} KB)</span>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedFiles((prev) => prev.filter((_, i) => i !== idx))}
+                                className="text-blue-600 hover:text-red-600 ml-0.5 cursor-pointer"
+                                title="Remove file"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div className="flex space-x-4">
                     <button

@@ -203,17 +203,20 @@ def filter_resolution_for_role(resolution_text: Optional[str], role: str = "user
         return raw
 
     role_l = str(role or "user").strip().lower()
-    if role_l in ("technician", "admin", "super_admin"):
+    if role_l in ("technician", "developer", "admin", "super_admin"):
         return raw
 
-    # Two-tier markers used across CTTC resolution agent & confidentiality tests
+    # Two-tier markers used across CTTC & LKB resolution agents
     if "[Engineering & Operations Protocol]" in raw:
         customer_part = raw.split("[Engineering & Operations Protocol]", 1)[0].strip()
         return customer_part
 
-    if "### 🔧 TECHNICIAN FIELD REMEDIATION" in raw:
-        customer_part = raw.split("### 🔧 TECHNICIAN FIELD REMEDIATION", 1)[0].strip()
-        return customer_part
+    for staff_marker in (
+        "### 🔧 TECHNICIAN FIELD REMEDIATION",
+        "### 💻 DEVELOPER ENGINEERING REMEDIATION",
+    ):
+        if staff_marker in raw:
+            return raw.split(staff_marker, 1)[0].strip()
 
     sanitized = sanitize_customer_resolution(raw, audience="subscriber")
     if "[Engineering & Operations Protocol]" in sanitized:

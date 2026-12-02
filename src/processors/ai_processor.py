@@ -104,32 +104,43 @@ class AIProcessor:
         return {"Value": priority_value,
                 "Label": self.reference_data.get("priority", {}).get(priority_value, "Medium")}
 
-    def extract_metadata(self, title: str, description: str, model: str = 'llama3.1-70b') -> Optional[Dict]:
+    def extract_metadata(self, title: str, description: str, model: str = 'llama3.1-70b', org_id: str = 'CTTC') -> Optional[Dict]:
         """
         Extracts structured metadata from the ticket title and description using LLM.
-
-        Args:
-            title (str): Ticket title
-            description (str): Ticket description
-            model (str): LLM model to use
-
-        Returns:
-            dict: Extracted metadata or None if failed
         """
-        prompt = f"""
-        Analyze the following IT support ticket title and description and extract the specified metadata in JSON format.
-        Ensure all fields are present. For urgency_level, analyze the impact and urgency based on the issue described.
-
-        Ticket Title: "{title}"
-        Ticket Description: "{description}"
-
-        Guidelines for urgency_level assessment (same scale as ticket PRIORITY):
+        is_lkb = str(org_id or '').strip().upper() == '64_SQUARES'
+        if is_lkb:
+            domain_intro = (
+                "Analyze the following LKB software & data platform support ticket (Matterhorn and Ontologics applications) "
+                "and extract the specified metadata in JSON format."
+            )
+            urgency_guidelines = """        Guidelines for urgency_level assessment (same scale as ticket PRIORITY):
+        - "Critical": Matterhorn or Ontologics platform down for all users, severe data corruption/loss,
+          broken production pipeline blocking business decisions, or security/access-control breach
+        - "High": major Matterhorn or Ontologics feature broken (analytics failing, ontology/data quality errors,
+          API 500 errors, login/auth failure) blocking a user or team with no workaround
+        - "Medium": degraded performance, UI/layout bugs, intermittent errors, or non-blocking data discrepancies
+        - "Low": feature requests, minor cosmetic UI tweaks, documentation questions, or routine configuration"""
+        else:
+            domain_intro = (
+                "Analyze the following IT support ticket title and description and extract the specified metadata in JSON format."
+            )
+            urgency_guidelines = """        Guidelines for urgency_level assessment (same scale as ticket PRIORITY):
         - "Critical": outage affecting many customers or a site (area outage, OLT/PON port down,
           cabinet damage, core link down), security breach, or a business/medical service fully down
         - "High": one customer with NO service at all (no internet, red/LOS ONT light, cut fiber,
           dead ONT or router)
         - "Medium": service works but is degraded or intermittent (slowness, drops, echo)
-        - "Low": no fault: questions, configuration changes, moves/installs, billing
+        - "Low": no fault: questions, configuration changes, moves/installs, billing"""
+
+        prompt = f"""
+        {domain_intro}
+        Ensure all fields are present. For urgency_level, analyze the impact and urgency based on the issue described.
+
+        Ticket Title: "{title}"
+        Ticket Description: "{description}"
+
+{urgency_guidelines}
 
         Guidelines for error_messages extraction:
         - Look for specific error codes, error numbers, or exact error text in quotes

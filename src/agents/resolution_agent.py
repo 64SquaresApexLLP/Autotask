@@ -54,29 +54,21 @@ class ResolutionAgent:
 
     def generate_resolution(self, ticket_data: Dict, classified_data: Dict,
                           extracted_metadata: Dict, ticket_number: str = "",
-                          similar_tickets: Optional[List[Dict]] = None) -> str:
+                          similar_tickets: Optional[List[Dict]] = None,
+                          org_id: str = "CTTC") -> str:
         """
-        Generate a resolution note for a ticket with mandatory safety precautions.
-
-        Args:
-            ticket_data (Dict): Original ticket data (title, description)
-            classified_data (Dict): Classification results (ISSUETYPE, PRIORITY, etc.)
-            extracted_metadata (Dict): Extracted metadata (main_issue, affected_system, etc.)
-            ticket_number (str): Ticket number for logging
-            similar_tickets (List[Dict], optional): Similar historical tickets with past resolutions
-
-        Returns:
-            str: Generated resolution note with actionable steps and safety precautions
+        Generate a resolution note for a ticket tailored to the organisation's domain.
         """
-        logger.info(f"📝 Generating resolution with safety precautions for ticket {ticket_number}")
+        org_clean = str(org_id or ticket_data.get("organisation_id") or "CTTC").strip().upper()
+        logger.info(f"📝 Generating resolution for ticket {ticket_number} (org={org_clean})")
 
         if not self.enabled:
-            logger.warning(f"❌ DB Connection not available - using fallback resolution with safety precautions")
-            return self._generate_fallback_resolution(extracted_metadata, classified_data, similar_tickets)
+            logger.warning("❌ DB Connection not available - using fallback resolution template")
+            return self._generate_fallback_resolution(extracted_metadata, classified_data, similar_tickets, org_id=org_clean)
 
         for attempt in range(self.max_retries):
             try:
-                return self._generate_llm_resolution(ticket_data, classified_data, extracted_metadata, similar_tickets)
+                return self._generate_llm_resolution(ticket_data, classified_data, extracted_metadata, similar_tickets, org_id=org_clean)
             except Exception as e:
                 logger.warning(f"Attempt {attempt + 1}/{self.max_retries} failed: {str(e)}")
                 if attempt < self.max_retries - 1:
@@ -84,26 +76,18 @@ class ResolutionAgent:
                     time.sleep(self.retry_delay)
                 else:
                     logger.error(f"❌ All resolution generation attempts failed for {ticket_number}: {str(e)}")
-                    return self._generate_fallback_resolution(extracted_metadata, classified_data, similar_tickets)
+                    return self._generate_fallback_resolution(extracted_metadata, classified_data, similar_tickets, org_id=org_clean)
 
     def _generate_llm_resolution(self, ticket_data: Dict, classified_data: Dict,
                                extracted_metadata: Dict,
-                               similar_tickets: Optional[List[Dict]] = None) -> str:
+                               similar_tickets: Optional[List[Dict]] = None,
+                               org_id: str = "CTTC") -> str:
         """
         Generate resolution using LLM (internal method).
-
-        Args:
-            ticket_data: Original ticket data
-            classified_data: Classification results
-            extracted_metadata: Extracted metadata
-            similar_tickets: Similar historical tickets
-
-        Returns:
-            str: LLM-generated resolution
         """
         logger.debug("Calling Cortex LLM for resolution generation...")
 
-        prompt = self._build_resolution_prompt(ticket_data, classified_data, extracted_metadata, similar_tickets)
+        prompt = self._build_resolution_prompt(ticket_data, classified_data, extracted_metadata, similar_tickets, org_id=org_id)
 
         try:
             llm_response = self.db_connection.call_cortex_llm(
@@ -115,9 +99,11 @@ class ResolutionAgent:
             if isinstance(llm_response, str) and llm_response.strip():
                 logger.info(f"✅ Resolution generated successfully ({len(llm_response)} chars)")
                 res_clean = llm_response.strip()
-                # Ensure safety precautions block is guaranteed
-                if "SAFETY PRECAUTIONS" not in res_clean.upper():
-                    res_clean += "\n\n" + self._get_context_safety_precautions(extracted_metadata, classified_data)
+                if str(org_id or "CTTC").strip().upper() == "64_SQUARES":
+                    if "CHECKLIST" not in res_clean.upper() and "SAFETY" not in res_clean.upper():
+                        res_clean += "\n\n" + self._get_context_safety_precautions(extracted_metadata, classified_data, org_id=org_id)
+                elif "SAFETY PRECAUTIONS" not in res_clean.upper():
+                    res_clean += "\n\n" + self._get_context_safety_precautions(extracted_metadata, classified_data, org_id=org_id)
                 return res_clean
             else:
                 logger.error(f"❌ LLM returned empty/invalid response: {llm_response}")
@@ -129,9 +115,10 @@ class ResolutionAgent:
 
     def _build_resolution_prompt(self, ticket_data: Dict, classified_data: Dict,
                                 extracted_metadata: Dict,
-                                similar_tickets: Optional[List[Dict]] = None) -> str:
+                                similar_tickets: Optional[List[Dict]] = None,
+                                org_id: str = "CTTC") -> str:
         """
-        Build the LLM prompt for resolution generation with mandatory safety precautions.
+        Build the LLM prompt for resolution generation tailored to CTTC (telecom) or LKB (Matterhorn & Ontologics).
         """
         similar_context = ""
         if similar_tickets:
@@ -140,6 +127,57 @@ class ResolutionAgent:
                 similar_context = "\nRELEVANT HISTORICAL RESOLUTIONS FROM KNOWLEDGE BASE:\n"
                 for i, st in enumerate(valid_sim[:2]):
                     similar_context += f"Reference #{i+1} ({st.get('TICKETNUMBER', 'N/A')} - {st.get('TITLE', 'N/A')}):\n{st.get('RESOLUTION')}\n---\n"
+
+        if str(org_id or "CTTC").strip().upper() == "64_SQUARES":
+            return f'''
+You are a Senior Software & Data Platform Engineer for LKB supporting the Matterhorn and Ontologics applications.
+Based on the extracted metadata and ticket details below, generate TWO DISTINCT, PRACTICAL RESOLUTIONS focused strictly on Matterhorn and Ontologics software, data pipelines, analytics, UI, APIs, and ontology modeling.
+DO NOT include any telecommunications, fiber optic, ONT, OLT, router, or physical hardware field-technician instructions.
+
+RESOLUTION STRUCTURE REQUIREMENTS (Follow this exact layout):
+
+### 👤 USER SELF-SERVICE GUIDANCE
+- Target Audience: Business user / analyst using Matterhorn or Ontologics.
+- Tone: Clear, friendly, concise plain English.
+- Content:
+  1. Quick browser/session checks (hard refresh, clear stale cache, verify selected workspace/filters/date range).
+  2. Input & permissions verification (confirm required parameters, dataset selection, or user permissions).
+  3. Helpful reproduction info to note (exact screen/module in Matterhorn or Ontologics, timestamp, screenshot or error text).
+  4. Next steps: Reassurance that an LKB Developer has been assigned to investigate and deploy a fix.
+
+### 💻 DEVELOPER ENGINEERING REMEDIATION (Matterhorn & Ontologics)
+- Target Audience: LKB Software / Data / Ontology Developer.
+- Tone: Concise, actionable engineering diagnostics and remediation steps.
+- Content:
+  1. Root Cause Investigation (check application logs, API response payloads, UI console/network traces, Snowflake queries, or ontology graph definitions).
+  2. Data Quality & Pipeline Validation (verify upstream tables, transformations, schema/model mappings, and edge cases in Matterhorn/Ontologics).
+  3. Code / Configuration / Query Fix (targeted patch steps, performance tuning, or ontology schema update).
+  4. Verification & Acceptance Tests (unit/integration tests, UI/API regression check, and data accuracy verification).
+
+⚠️ DEPLOYMENT & DATA SAFETY CHECKLIST:
+- DATA INTEGRITY: Back up or snapshot affected datasets/ontology models before applying schema or data fixes.
+- TENANT & ACCESS ISOLATION: Verify permissions and role-based boundaries remain intact after the change.
+- REGRESSION & ROLLBACK: Validate in staging/local before production deployment and keep a clean rollback plan.
+
+Do NOT output raw JSON or code backticks. Generate clean text using the headers above.
+
+TICKET DETAILS:
+Title: {ticket_data.get('title', 'N/A')}
+Description: {ticket_data.get('description', 'N/A')}
+Issue Type: {self._extract_field(classified_data, 'ISSUETYPE', 'Software')}
+Priority: {self._extract_field(classified_data, 'PRIORITY', 'Medium')}
+
+EXTRACTED METADATA:
+Main Issue: {extracted_metadata.get('main_issue', 'N/A')}
+Affected System: {extracted_metadata.get('affected_system', 'Matterhorn / Ontologics')}
+Urgency Level: {extracted_metadata.get('urgency_level', 'N/A')}
+Error Messages: {extracted_metadata.get('error_messages', 'N/A')}
+Technical Keywords: {', '.join(extracted_metadata.get('technical_keywords', [])) if isinstance(extracted_metadata.get('technical_keywords'), list) else extracted_metadata.get('technical_keywords', 'N/A')}
+User Actions: {extracted_metadata.get('user_actions', 'N/A')}
+Suggested Resolution Approach: {extracted_metadata.get('resolution_indicators', 'N/A')}
+{similar_context}
+Generate both User and Developer resolutions with the ⚠️ DEPLOYMENT & DATA SAFETY CHECKLIST:
+'''
 
         return f'''
 You are an expert IT and Telecommunications Support Engineer. Based on the extracted metadata and ticket details below, you MUST generate TWO DISTINCT, COMPREHENSIVE RESOLUTIONS followed by domain safety precautions:
@@ -192,8 +230,15 @@ Suggested Resolution Approach: {extracted_metadata.get('resolution_indicators', 
 Generate both Subscriber and Technician resolutions with mandatory ⚠️ SAFETY PRECAUTIONS:
 '''
 
-    def _get_context_safety_precautions(self, extracted_metadata: Dict, classified_data: Dict) -> str:
-        """Helper to generate targeted safety precautions based on affected technologies."""
+    def _get_context_safety_precautions(self, extracted_metadata: Dict, classified_data: Dict, org_id: str = "CTTC") -> str:
+        """Helper to generate targeted safety/deployment precautions based on organisation domain."""
+        if str(org_id or "CTTC").strip().upper() == "64_SQUARES":
+            return (
+                "⚠️ DEPLOYMENT & DATA SAFETY CHECKLIST:\n"
+                "- DATA INTEGRITY: Snapshot or back up affected Snowflake/Matterhorn/Ontologics records before modifying data or schemas.\n"
+                "- ACCESS & TENANT BOUNDARIES: Verify user/developer/admin permissions remain intact after applying the fix.\n"
+                "- REGRESSION TESTING: Validate UI, API, analytics, and ontology outputs before deploying to production."
+            )
         all_text = f"{extracted_metadata.get('main_issue', '')} {extracted_metadata.get('affected_system', '')} {extracted_metadata.get('technical_keywords', '')}".lower()
         issue_type = self._extract_field(classified_data, 'ISSUETYPE', '').lower()
 
@@ -220,10 +265,28 @@ Generate both Subscriber and Technician resolutions with mandatory ⚠️ SAFETY
 
     def _generate_fallback_resolution(self, extracted_metadata: Dict,
                                     classified_data: Dict,
-                                    similar_tickets: Optional[List[Dict]] = None) -> str:
+                                    similar_tickets: Optional[List[Dict]] = None,
+                                    org_id: str = "CTTC") -> str:
         """
-        Generate a fallback resolution with comprehensive two-tier resolutions and safety precautions.
+        Generate a fallback resolution tailored to CTTC or LKB (Matterhorn & Ontologics).
         """
+        if str(org_id or "CTTC").strip().upper() == "64_SQUARES":
+            affected_system = extracted_metadata.get('affected_system', 'Matterhorn / Ontologics')
+            main_issue = extracted_metadata.get('main_issue', 'reported issue')
+            return (
+                "### 👤 USER SELF-SERVICE GUIDANCE\n"
+                f"1. Refresh Session: Hard-refresh your browser and confirm you are signed into the correct workspace in {affected_system}.\n"
+                "2. Verify Filters & Inputs: Double-check active filters, date ranges, and input parameters to rule out stale view state.\n"
+                "3. Capture Context: Note the exact page/module, timestamp, and any error message or screenshot.\n"
+                "4. Developer Assigned: An LKB Developer has been assigned to investigate and resolve this issue.\n\n"
+                "### 💻 DEVELOPER ENGINEERING REMEDIATION (Matterhorn & Ontologics)\n"
+                f"1. Reproduce & Trace: Reproduce '{main_issue}' in {affected_system} and inspect frontend console/network traces and backend API logs.\n"
+                "2. Data & Ontology Audit: Verify Snowflake queries, data quality validations, and Ontologics graph/entity mappings.\n"
+                "3. Implement Fix: Apply the targeted code, query, or ontology schema patch and add regression coverage.\n"
+                "4. Validate End-to-End: Confirm expected UI rendering, analytics accuracy, and API responses before closing.\n\n"
+                + self._get_context_safety_precautions(extracted_metadata, classified_data, org_id="64_SQUARES")
+            )
+
         logger.info("📋 Using fallback resolution template with subscriber and technician guidance")
 
         # If a similar ticket with resolution exists, leverage its proven resolution

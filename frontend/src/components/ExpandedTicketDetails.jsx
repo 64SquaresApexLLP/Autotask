@@ -12,6 +12,8 @@ import {
 } from 'lucide-react';
 import ResolutionView from './ResolutionView';
 import { parseResolutionContent } from '../utils/resolutionParser';
+import useAuth from '../hooks/useAuth';
+import { getOrgLabels } from '../utils/orgLabels';
 
 export { parseResolutionContent };
 
@@ -29,6 +31,9 @@ const getStatusIcon = (status) => {
 };
 
 const ExpandedTicketDetails = ({ ticket }) => {
+  const { user } = useAuth();
+  const orgLabels = getOrgLabels(user);
+  const isLkbClient = orgLabels.isLkb && String(user?.role || '').toLowerCase() === 'user';
   if (!ticket) return null;
 
   return (
@@ -110,11 +115,29 @@ const ExpandedTicketDetails = ({ ticket }) => {
         )}
       </div>
 
-      {/* Two-Tier Resolution Section: Subscriber & Technician */}
-      {ticket.resolution && (
-        <div className="pt-1">
-          <ResolutionView resolution={ticket.resolution} initialTab="all" />
-        </div>
+      {/* Resolution Section: LKB clients see ONLY Developer Response (AI solution is internal-only); CTTC unchanged */}
+      {isLkbClient ? (
+        ticket.resolution ? (
+          <div className="bg-emerald-50/70 rounded-lg border border-emerald-200 p-4 shadow-sm">
+            <div className="flex items-center gap-2 text-emerald-900 font-bold text-sm mb-1.5">
+              <CheckCircle className="w-4 h-4 text-emerald-600 flex-shrink-0" />
+              <span>Developer Resolution Response</span>
+            </div>
+            <div className="text-xs md:text-sm text-emerald-950 leading-relaxed whitespace-pre-line">
+              {ticket.resolution}
+            </div>
+          </div>
+        ) : (
+          <div className="text-xs md:text-sm text-gray-500 italic bg-white p-3 rounded-lg border border-gray-200">
+            Your ticket is assigned to the LKB support/development team. You will receive an email confirmation once resolved.
+          </div>
+        )
+      ) : (
+        ticket.resolution && (
+          <div className="pt-1">
+            <ResolutionView resolution={ticket.resolution} initialTab="all" />
+          </div>
+        )
       )}
     </div>
   );

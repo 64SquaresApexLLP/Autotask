@@ -9,8 +9,10 @@ if sys.platform == "win32":
         if hasattr(_stream, "reconfigure"):
             _stream.reconfigure(encoding="utf-8")
 
-from fastapi import FastAPI, HTTPException, Query, Header, Request, Depends, status, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Header, Request, Depends, status, WebSocket, WebSocketDisconnect, UploadFile, File
+from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
+import base64
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
 import hashlib
@@ -48,6 +50,7 @@ from src.agents.intake_agent import IntakeClassificationAgent
 # from src.agents.assignment_agent import AssignmentAgentIntegration  # Not used directly
 from src.agents.notification_agent import NotificationAgent
 from src.database.snowflake_db import SnowflakeConnection
+from src.database.tenant_tables import tenant_table, rewrite_org64_table_names
 from src.database.ticket_db import TicketDB
 from src.data.data_manager import DataManager
 
@@ -80,6 +83,7 @@ from src.services.ticket_lifecycle_service import (
     compute_resolved_ever_analytics,
     reconcile_logical_tickets,
 )
+from src.security.attachment_guard import AttachmentSecurityGuard, AttachmentSecurityError
 from src.security.guards import (
     audit_logger,
     authenticate_websocket,
@@ -694,6 +698,8 @@ async def login(login_request: dict, request: Request):
         username = (login_request.get("username") or "").strip()
         password = login_request.get("password") or ""
         requested_role = (login_request.get("role") or "user").strip().lower()
+        if requested_role == "developer":
+            requested_role = "technician"
         selected_org = (login_request.get("selected_organisation") or "").strip().upper()
 
         check_rate_limit("login", f"{get_client_ip(request)}:{username.lower()}", max_requests=RATE_LIMIT_LOGIN_PER_MIN, window_seconds=60)
@@ -720,11 +726,17 @@ async def login(login_request: dict, request: Request):
 
         tokens = control_store.issue_token_pair(ctx)
 
+        role_display = (
+            "Developer" if (ctx.organisation_id == "64_SQUARES" and ctx.role == "technician")
+            else ("User" if (ctx.organisation_id == "64_SQUARES" and ctx.role == "user") else ctx.role.title())
+        )
+
         return {
             **tokens,
             "user": {
                 "username": ctx.username,
                 "role": ctx.role,
+                "role_display": role_display,
                 "email": ctx.email,
                 "full_name": ctx.full_name,
                 "phone_number": ctx.phone_number,
@@ -788,9 +800,16 @@ async def logout(ctx: TenantContext = Depends(get_tenant_context)):
 @app.get("/auth/me")
 async def get_current_user_info(current_user: dict = Depends(get_current_user)):
     """Get current authenticated user and server-resolved organisation context."""
+    org_id = current_user.get("organisation_id")
+    role_val = current_user["role"]
+    role_display = (
+        "Developer" if (org_id == "64_SQUARES" and role_val == "technician")
+        else ("User" if (org_id == "64_SQUARES" and role_val == "user") else str(role_val).title())
+    )
     return {
         "username": current_user["username"],
-        "role": current_user["role"],
+        "role": role_val,
+        "role_display": role_display,
         "email": current_user.get("email"),
         "full_name": current_user.get("full_name"),
         "phone_number": current_user.get("phone_number"),
@@ -1424,12 +1443,13 @@ def get_closed_tickets(
 
         cursor = snowflake_conn.conn.cursor()
 
-        # Check if CTTC_MOCK_CLOSED_TICKETS table exists in caller's schema
+        # Check if closed tickets table exists in caller's schema
+        closed_tbl = tenant_table(ctx.schema, "CTTC_MOCK_CLOSED_TICKETS")
         check_table_query = """
         SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES
-        WHERE TABLE_SCHEMA = %s AND TABLE_NAME = 'CTTC_MOCK_CLOSED_TICKETS'
+        WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
         """
-        cursor.execute(check_table_query, (ctx.schema,))
+        cursor.execute(check_table_query, (ctx.schema, closed_tbl))
         table_exists = cursor.fetchone()[0] > 0
 
         if not table_exists:
@@ -1442,7 +1462,7 @@ def get_closed_tickets(
             TICKETNUMBER, TITLE, DESCRIPTION, TICKETTYPE, TICKETCATEGORY,
             ISSUETYPE, SUBISSUETYPE, DUEDATETIME, PRIORITY, STATUS, RESOLUTION,
             TECHNICIANEMAIL, TECHNICIAN_ID, USEREMAIL, USERID, PHONENUMBER, CLOSED_AT, ORIGINAL_CREATED_AT
-        FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_CLOSED_TICKETS
+        FROM {SF_DATABASE}.{ctx.schema}.{closed_tbl}
         ORDER BY CLOSED_AT DESC
         LIMIT %s OFFSET %s
         """
@@ -2513,7 +2533,10 @@ def update_ticket_status_priority(ticket_number: str, update_request: TicketUpda
                     if work_note_text:
                         existing_resolution = ticket_dict.get('RESOLUTION') or ''
                         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M')
-                        note_entry = f"[{timestamp}] {work_note_text}"
+                        if ctx.organisation_id == "64_SQUARES":
+                            note_entry = f"[{timestamp}] [Developer Response] {work_note_text}"
+                        else:
+                            note_entry = f"[{timestamp}] {work_note_text}"
                         new_resolution = f"{existing_resolution}\n{note_entry}" if existing_resolution else note_entry
                         update_parts.append("RESOLUTION = %s")
                         update_values.append(new_resolution)
@@ -2524,6 +2547,39 @@ def update_ticket_status_priority(ticket_number: str, update_request: TicketUpda
                         update_values.extend([ticket_dot, ticket_dash])
                         snowflake_conn.execute_query(update_query, tuple(update_values))
                         sf_updated = True
+
+                    # LKB ONLY: Send resolution confirmation email to client when developer resolves ticket
+                    if (
+                        ctx.organisation_id == "64_SQUARES"
+                        and update_request.status
+                        and update_request.status.strip().lower() in ('resolved', 'closed', 'complete', 'completed')
+                    ):
+                        client_email = str(ticket_dict.get('USEREMAIL') or '').strip()
+                        if client_email and '@' in client_email:
+                            import threading as _threading
+                            _dev_msg = (update_request.work_note or "").strip() or "Your issue has been resolved by our development team."
+                            _t_title = str(ticket_dict.get('TITLE') or ticket_dot)
+                            _dev_name = ctx.full_name or ctx.username or "LKB Support Team"
+
+                            def _send_lkb_resolution_email(
+                                _to=client_email, _tnum=ticket_dot, _title=_t_title, _msg=_dev_msg, _by=_dev_name
+                            ):
+                                try:
+                                    notif = NotificationAgent(db_connection=snowflake_conn)
+                                    subject = f"[LKB Support] Ticket #{_tnum} Resolved: {_title}"
+                                    body = (
+                                        f"Hello,\n\n"
+                                        f"Your LKB support ticket #{_tnum} ({_title}) has been marked as Resolved.\n\n"
+                                        f"Developer Response ({_by}):\n{_msg}\n\n"
+                                        f"You can view the ticket details anytime in your LKB User Dashboard.\n\n"
+                                        f"Best regards,\nLKB Support & Development Team"
+                                    )
+                                    notif._send_email(_to, subject, body)
+                                except Exception as _email_err:
+                                    logger.warning(f"LKB resolution confirmation email failed for {_tnum}: {_email_err}")
+
+                            _threading.Thread(target=_send_lkb_resolution_email, daemon=True).start()
+                            updated_fields['resolution_email_queued'] = client_email
 
                     # Synchronize with caller schema CTTC_MOCK_CLOSED_TICKETS table if status was updated
                     if update_request.status:
@@ -2620,8 +2676,9 @@ def escalate_ticket(ticket_number: str, escalation_data: EscalationRequest, ctx:
             raise HTTPException(status_code=503, detail="Database connection unavailable")
 
         # Get current ticket data inside caller's schema
+        tickets_tbl = tenant_table(ctx.schema, "CTTC_MOCK_TICKETS")
         get_ticket_query = f"""
-        SELECT * FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER = %s
+        SELECT * FROM {SF_DATABASE}.{ctx.schema}.{tickets_tbl} WHERE TICKETNUMBER = %s
         """
         cursor = snowflake_conn.conn.cursor()
         cursor.execute(get_ticket_query, (ticket_number,))
@@ -2636,7 +2693,7 @@ def escalate_ticket(ticket_number: str, escalation_data: EscalationRequest, ctx:
 
         # Update ticket status to Escalated inside caller's schema
         update_query = f"""
-        UPDATE {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS
+        UPDATE {SF_DATABASE}.{ctx.schema}.{tickets_tbl}
         SET STATUS = 'Escalated'
         WHERE TICKETNUMBER = %s
         """
@@ -2687,11 +2744,322 @@ def escalate_ticket(ticket_number: str, escalation_data: EscalationRequest, ctx:
             escalated_to_manager=escalation_sent,
             manager_email=manager_email
         )
-
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to escalate ticket: {str(e)}")
+
+
+class EscalateToDevRequest(BaseModel):
+    qa_notes: Optional[str] = Field(None, description="QA triage findings / reproduction steps for AI developer routing")
+
+
+@app.post("/tickets/{ticket_number}/escalate-to-dev")
+def escalate_ticket_to_dev(
+    ticket_number: str,
+    payload: EscalateToDevRequest,
+    ctx: TenantContext = Depends(require_staff),
+):
+    """
+    LKB Workflow Stage 2: QA escalates a triaged ticket to the best-matching Developer.
+    AI (AssignmentAgent) evaluates Frontend Dev, Backend Dev, Full Stack Dev, and AWS Infra Manager
+    candidates (excluding QA), reassigns the ticket in Snowflake, and sets STATUS = 'In Progress'.
+    """
+    if not snowflake_conn or not snowflake_conn.is_connected():
+        raise HTTPException(status_code=503, detail="Snowflake database connection unavailable")
+    if not intake_agent or not getattr(intake_agent, "assignment_agent", None):
+        raise HTTPException(status_code=503, detail="AI assignment engine unavailable")
+
+    rows = snowflake_conn.execute_query(
+        f"SELECT * FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER = %s LIMIT 1",
+        (ticket_number,),
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_number} not found")
+
+    t_row = rows[0]
+    old_tech_id = t_row.get("TECHNICIAN_ID") or ""
+    qa_notes = (payload.qa_notes or "").strip()
+    combined_desc = str(t_row.get("DESCRIPTION") or "")
+    if qa_notes:
+        combined_desc = f"{combined_desc}\n\n[QA Triage Notes]: {qa_notes}"
+
+    intake_payload = {
+        "new_ticket": {
+            "ticket_number": ticket_number,
+            "title": t_row.get("TITLE") or "",
+            "description": combined_desc,
+            "priority": t_row.get("PRIORITY") or "Medium",
+            "due_date": t_row.get("DUEDATETIME") or "",
+            "user_name": t_row.get("USERID") or "User",
+            "user_email": t_row.get("USEREMAIL") or "",
+            "organisation_id": ctx.organisation_id,
+            "classified_data": {
+                "ISSUETYPE": {"Label": t_row.get("ISSUETYPE") or "Software/SaaS"},
+                "SUBISSUETYPE": {"Label": t_row.get("SUBISSUETYPE") or "General"},
+                "TICKETCATEGORY": {"Label": t_row.get("TICKETCATEGORY") or "Standard"},
+                "PRIORITY": {"Label": t_row.get("PRIORITY") or "Medium"},
+            },
+        }
+    }
+
+    ai_result = intake_agent.assignment_agent.process_ticket_assignment(
+        intake_payload,
+        tenant_context=ctx,
+        exclude_roles=["qa", "tech lead"],
+    )
+    assign_info = ai_result.get("assignment_result", {}) if isinstance(ai_result, dict) else {}
+    dev_id = assign_info.get("technician_id")
+    dev_name = assign_info.get("assigned_technician") or dev_id
+    dev_email = assign_info.get("technician_email") or ""
+    reasoning = assign_info.get("reasoning") or "Selected by AI developer matching"
+    match_pct = assign_info.get("skill_match_percentage") or 0
+
+    if not dev_id:
+        raise HTTPException(
+            status_code=409,
+            detail="No eligible developer found in organisation to receive QA escalation.",
+        )
+
+    # Look up assigned developer's role label for response clarity
+    dev_role = ""
+    dev_rows = snowflake_conn.execute_query(
+        f"SELECT ROLE FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA WHERE TECHNICIAN_ID = %s LIMIT 1",
+        (dev_id,),
+    )
+    if dev_rows:
+        dev_role = dev_rows[0].get("ROLE") or ""
+
+    # Update ticket in Snowflake: reassign from QA -> chosen Dev and advance status to In Progress
+    tickets_tbl = tenant_table(ctx.schema, "CTTC_MOCK_TICKETS")
+    tech_tbl = tenant_table(ctx.schema, "CTTC_MOCK_TECHNICIAN_DATA")
+    with snowflake_conn.conn.cursor() as cur:
+        cur.execute(
+            f"""
+            UPDATE {SF_DATABASE}.{ctx.schema}.{tickets_tbl}
+            SET TECHNICIAN_ID = %s,
+                TECHNICIANEMAIL = %s,
+                STATUS = 'In Progress',
+                ASSIGNED_AT = SYSDATE()
+            WHERE TICKETNUMBER = %s
+            """,
+            (dev_id, dev_email, ticket_number),
+        )
+        # Decrement previous QA assignee's workload if different from the newly assigned dev
+        if old_tech_id and old_tech_id != dev_id:
+            cur.execute(
+                f"""
+                UPDATE {SF_DATABASE}.{ctx.schema}.{tech_tbl}
+                SET CURRENT_WORKLOAD = GREATEST(COALESCE(CURRENT_WORKLOAD, 0) - 1, 0)
+                WHERE TECHNICIAN_ID = %s
+                """,
+                (old_tech_id,),
+            )
+
+    audit_logger.record(
+        action="QA_ESCALATE_TO_DEV",
+        outcome="SUCCESS",
+        organisation_id=ctx.organisation_id,
+        identity_id=ctx.identity_id,
+        role=ctx.role,
+        target=ticket_number,
+        metadata={"from_tech": old_tech_id, "to_dev": dev_id, "dev_role": dev_role, "match_pct": match_pct},
+    )
+
+    return {
+        "success": True,
+        "ticket_number": ticket_number,
+        "status": "In Progress",
+        "assigned_developer": dev_name,
+        "technician_id": dev_id,
+        "technician_email": dev_email,
+        "developer_role": dev_role,
+        "skill_match_percentage": match_pct,
+        "reasoning": reasoning,
+        "message": f"Escalated to {dev_name} ({dev_role or 'Developer'}) via AI selection.",
+    }
+
+
+_attachment_guard = AttachmentSecurityGuard()
+
+
+def _get_lkb_ticket_for_attachment_access(ticket_number: str, ctx: TenantContext) -> Dict[str, Any]:
+    """Verify LKB-only scope and caller authorization (ticket owner or staff) for attachments."""
+    if ctx.organisation_id != "64_SQUARES":
+        raise HTTPException(status_code=403, detail="Ticket attachments are enabled for LKB only")
+    if not snowflake_conn or not snowflake_conn.is_connected():
+        raise HTTPException(status_code=503, detail="Database connection unavailable")
+    rows = snowflake_conn.execute_query(
+        f"SELECT TICKETNUMBER, ORGANISATION_ID, USERID, USEREMAIL FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS WHERE TICKETNUMBER = %s LIMIT 1",
+        (ticket_number,),
+    )
+    if not rows:
+        rows = snowflake_conn.execute_query(
+            f"SELECT TICKETNUMBER, ORGANISATION_ID, USERID, USEREMAIL FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_CLOSED_TICKETS WHERE TICKETNUMBER = %s LIMIT 1",
+            (ticket_number,),
+        )
+    if not rows:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_number} not found")
+    t_row = rows[0]
+    if not ticket_belongs_to_org(t_row, ctx):
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_number} not found")
+    if ctx.role.lower() == "user" and not ticket_belongs_to_user(t_row, ctx):
+        raise HTTPException(status_code=403, detail="Not authorised to access attachments on this ticket")
+    return t_row
+
+
+def _ensure_lkb_attachments_table() -> None:
+    """Ensure TEST_DB.ORG_64SQUARES.TICKET_ATTACHMENTS exists in Snowflake."""
+    if not snowflake_conn or not snowflake_conn.is_connected():
+        return
+    with snowflake_conn.conn.cursor() as cur:
+        cur.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {SF_DATABASE}.ORG_64SQUARES.TICKET_ATTACHMENTS (
+                ATTACHMENT_ID       VARCHAR(36)       NOT NULL,
+                ORGANISATION_ID     VARCHAR(64)       NOT NULL DEFAULT '64_SQUARES',
+                TICKETNUMBER        VARCHAR(32)       NOT NULL,
+                ORIGINAL_FILENAME   VARCHAR(512)      NOT NULL,
+                MIME_TYPE           VARCHAR(128)      NOT NULL,
+                SIZE_BYTES          NUMBER(12,0)      NOT NULL,
+                FILE_CONTENT_BASE64 VARCHAR(16777216) NOT NULL,
+                UPLOADED_BY         VARCHAR(128)      NULL,
+                UPLOADED_AT         TIMESTAMP_NTZ     NOT NULL DEFAULT SYSDATE()
+            )
+            """
+        )
+
+
+@app.post("/tickets/{ticket_number}/attachments")
+async def upload_ticket_attachments(
+    ticket_number: str,
+    files: List[UploadFile] = File(...),
+    ctx: TenantContext = Depends(get_tenant_context),
+):
+    """Upload screenshots or supporting files for an LKB ticket directly into Snowflake."""
+    _get_lkb_ticket_for_attachment_access(ticket_number, ctx)
+    _ensure_lkb_attachments_table()
+
+    uploaded: List[Dict[str, Any]] = []
+    max_sf_raw_bytes = 8 * 1024 * 1024  # 8 MB raw -> ~10.7 MB base64 (safely within Snowflake 16 MB VARCHAR)
+
+    for f in files:
+        raw_bytes = await f.read()
+        if len(raw_bytes) > max_sf_raw_bytes:
+            raise HTTPException(status_code=400, detail=f"File '{f.filename}' exceeds 8 MB Snowflake attachment limit")
+        try:
+            meta = _attachment_guard.validate_and_prepare(
+                ctx,
+                ticket_number=ticket_number,
+                original_filename=f.filename or "attachment",
+                content_bytes=raw_bytes,
+                declared_mime=f.content_type,
+            )
+        except AttachmentSecurityError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        orig_name = os.path.basename(f.filename or meta.safe_filename)
+        b64_payload = base64.b64encode(raw_bytes).decode("ascii")
+        uploaded_by = ctx.full_name or ctx.username
+
+        with snowflake_conn.conn.cursor() as cur:
+            cur.execute(
+                f"""
+                INSERT INTO {SF_DATABASE}.{ctx.schema}.TICKET_ATTACHMENTS (
+                    ATTACHMENT_ID, ORGANISATION_ID, TICKETNUMBER, ORIGINAL_FILENAME,
+                    MIME_TYPE, SIZE_BYTES, FILE_CONTENT_BASE64, UPLOADED_BY, UPLOADED_AT
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, SYSDATE())
+                """,
+                (
+                    meta.attachment_id,
+                    ctx.organisation_id,
+                    ticket_number,
+                    orig_name,
+                    meta.mime_type,
+                    meta.size_bytes,
+                    b64_payload,
+                    uploaded_by,
+                ),
+            )
+
+        uploaded.append({
+            "attachment_id": meta.attachment_id,
+            "original_filename": orig_name,
+            "mime_type": meta.mime_type,
+            "size_bytes": meta.size_bytes,
+            "uploaded_by": uploaded_by,
+            "uploaded_at": datetime.now(timezone.utc).isoformat(),
+            "storage": "snowflake",
+        })
+
+    cnt_rows = snowflake_conn.execute_query(
+        f"SELECT COUNT(*) AS CNT FROM {SF_DATABASE}.{ctx.schema}.TICKET_ATTACHMENTS WHERE TICKETNUMBER = %s",
+        (ticket_number,),
+    )
+    total_cnt = int(cnt_rows[0]["CNT"]) if cnt_rows else len(uploaded)
+    return {"ticket_number": ticket_number, "uploaded": uploaded, "total_attachments": total_cnt}
+
+
+@app.get("/tickets/{ticket_number}/attachments")
+def list_ticket_attachments(
+    ticket_number: str,
+    ctx: TenantContext = Depends(get_tenant_context),
+):
+    """List screenshots/files stored in Snowflake for an LKB ticket (visible to owner and resolving staff)."""
+    _get_lkb_ticket_for_attachment_access(ticket_number, ctx)
+    _ensure_lkb_attachments_table()
+    rows = snowflake_conn.execute_query(
+        f"""
+        SELECT ATTACHMENT_ID, ORIGINAL_FILENAME, MIME_TYPE, SIZE_BYTES, UPLOADED_BY, UPLOADED_AT
+        FROM {SF_DATABASE}.{ctx.schema}.TICKET_ATTACHMENTS
+        WHERE TICKETNUMBER = %s
+        ORDER BY UPLOADED_AT ASC
+        """,
+        (ticket_number,),
+    ) or []
+    items = [
+        {
+            "attachment_id": r.get("ATTACHMENT_ID"),
+            "original_filename": r.get("ORIGINAL_FILENAME"),
+            "mime_type": r.get("MIME_TYPE"),
+            "size_bytes": int(r.get("SIZE_BYTES") or 0),
+            "uploaded_by": r.get("UPLOADED_BY") or "",
+            "uploaded_at": r.get("UPLOADED_AT"),
+        }
+        for r in rows
+    ]
+    return {"ticket_number": ticket_number, "attachments": items}
+
+
+@app.get("/tickets/{ticket_number}/attachments/{attachment_id}")
+def download_ticket_attachment(
+    ticket_number: str,
+    attachment_id: str,
+    ctx: TenantContext = Depends(get_tenant_context),
+):
+    """Fetch a specific LKB ticket attachment directly from Snowflake."""
+    _get_lkb_ticket_for_attachment_access(ticket_number, ctx)
+    _ensure_lkb_attachments_table()
+    rows = snowflake_conn.execute_query(
+        f"""
+        SELECT ORIGINAL_FILENAME, MIME_TYPE, FILE_CONTENT_BASE64
+        FROM {SF_DATABASE}.{ctx.schema}.TICKET_ATTACHMENTS
+        WHERE TICKETNUMBER = %s AND ATTACHMENT_ID = %s
+        LIMIT 1
+        """,
+        (ticket_number, attachment_id),
+    ) or []
+    if not rows:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    row = rows[0]
+    raw_bytes = base64.b64decode(row["FILE_CONTENT_BASE64"])
+    safe_fn = re.sub(r'["\r\n\\]', "_", str(row.get("ORIGINAL_FILENAME") or "attachment"))
+    mime_type = str(row.get("MIME_TYPE") or "application/octet-stream")
+    return Response(
+        content=raw_bytes,
+        media_type=mime_type,
+        headers={"Content-Disposition": f'inline; filename="{safe_fn}"'},
+    )
 
 class ReminderRequest(BaseModel):
     """Model for due date reminder request"""
@@ -3252,7 +3620,8 @@ def ensure_technician_id_column():
         target_schemas = list(dict.fromkeys(["CTTC", "ORG_64SQUARES", SF_SCHEMA.strip().upper()]))
 
         for schema_name in target_schemas:
-            for table_name in ("CTTC_MOCK_TICKETS", "CTTC_MOCK_CLOSED_TICKETS"):
+            for logical_name in ("CTTC_MOCK_TICKETS", "CTTC_MOCK_CLOSED_TICKETS"):
+                table_name = tenant_table(schema_name, logical_name)
                 cursor.execute(
                     """
                     SELECT COUNT(*)
@@ -3395,6 +3764,14 @@ def create_ticket(request: TicketCreateRequest, http_request: Request, ctx: Tena
             assigned_technician_name = raw_name or "Unassigned"
             technician_email = raw_email
             technician_id = raw_id or ""
+            # LKB Workflow Stage 1: If assigned to a QA member, mark status as 'QA Triage'
+            if ctx.organisation_id == "64_SQUARES" and technician_id and snowflake_conn and snowflake_conn.is_connected():
+                qa_chk = snowflake_conn.execute_query(
+                    f"SELECT ROLE FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA WHERE TECHNICIAN_ID = %s LIMIT 1",
+                    (technician_id,),
+                )
+                if qa_chk and str(qa_chk[0].get("ROLE") or "").strip().lower() == "qa":
+                    status = "QA Triage"
             if assignment_info.get("admin_alert_required"):
                 audit_logger.record(
                     action="NO_ELIGIBLE_TECHNICIAN_ADMIN_ALERT",
@@ -3428,8 +3805,9 @@ def create_ticket(request: TicketCreateRequest, http_request: Request, ctx: Tena
                 })
             return sanitized
 
+        tickets_tbl = tenant_table(ctx.schema, "CTTC_MOCK_TICKETS")
         insert_query = f"""
-            INSERT INTO {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TICKETS (
+            INSERT INTO {SF_DATABASE}.{ctx.schema}.{tickets_tbl} (
                 TICKET_UID, ORGANISATION_ID,
                 TICKETNUMBER, TITLE, DESCRIPTION, TICKETTYPE, TICKETCATEGORY,
                 ISSUETYPE, SUBISSUETYPE, DUEDATETIME, PRIORITY, STATUS, RESOLUTION,
@@ -3519,7 +3897,12 @@ def create_ticket(request: TicketCreateRequest, http_request: Request, ctx: Tena
             except Exception as e_csv:
                 print(f"Warning saving ticket to CSV: {e_csv}")
 
-        safe_resolution = filter_resolution_for_role(resolution, ctx.role)
+        # LKB clients must NOT see AI-generated solutions (internal developer/support team only).
+        # CTTC preserves existing two-tier subscriber-safe filtering unchanged.
+        if ctx.organisation_id == "64_SQUARES" and ctx.role.lower() == "user":
+            safe_resolution = ""
+        else:
+            safe_resolution = filter_resolution_for_role(resolution, ctx.role)
         return TicketResponse(
             ticket_number=ticket_number,
             status="created",
@@ -4823,8 +5206,9 @@ async def create_admin_user(user_data: dict, ctx: TenantContext = Depends(_requi
     snowflake_err = ""
     if snowflake_conn and snowflake_conn.is_connected():
         try:
+            user_tbl = tenant_table(ctx.schema, "CTTC_MOCK_USER_DATA")
             ins_sql = f"""
-                INSERT INTO {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_USER_DATA (USER_ID, ORGANISATION_ID, NAME, USER_EMAIL, USER_PHONENUMBER, PASSWORD_HASH, CREATED_AT)
+                INSERT INTO {SF_DATABASE}.{ctx.schema}.{user_tbl} (USER_ID, ORGANISATION_ID, NAME, USER_EMAIL, USER_PHONENUMBER, PASSWORD_HASH, CREATED_AT)
                 VALUES (%s, %s, %s, %s, %s, %s, SYSDATE())
             """
             with snowflake_conn.conn.cursor() as cur:
@@ -5016,8 +5400,9 @@ async def create_admin_technician(tech_data: dict, ctx: TenantContext = Depends(
 
             is_on_call = new_tech["on_call_status"].lower() == "active"
             skills_joined = ", ".join(new_tech["skill_sets"])
+            tech_tbl = tenant_table(ctx.schema, "CTTC_MOCK_TECHNICIAN_DATA")
             ins_sql = f"""
-                INSERT INTO {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA
+                INSERT INTO {SF_DATABASE}.{ctx.schema}.{tech_tbl}
                 (TECHNICIAN_ID, ORGANISATION_ID, NAME, EMAIL, ROLE, SPECIALIZATIONS, SHIFT, SHIFT_START, SHIFT_END, IS_ON_CALL, SKILLS, CURRENT_WORKLOAD, STATUS, PASSWORD_HASH)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, 'ACTIVE', %s)
             """
@@ -5114,16 +5499,41 @@ async def delete_admin_technician(tech_id: str, ctx: TenantContext = Depends(_re
 
 @app.put("/admin/technicians/{tech_id}/schedule-skills")
 async def update_technician_schedule_and_skills(tech_id: str, update_data: dict, ctx: TenantContext = Depends(_require_admin_ctx)):
-    """Update technician working shift, on-call rotation, capacity, and skillsets in Snowflake"""
+    """Update technician/developer role, working shift, on-call rotation, capacity, and skillsets in Snowflake"""
     target = None
     for t in ADMIN_TECHNICIANS_STORE:
         if t["technician_id"] == tech_id or t["username"] == tech_id:
             target = t
             break
-            
+
+    # Non-CTTC / Snowflake-only developers may not be in CTTC's in-memory ADMIN_TECHNICIANS_STORE
+    if not target and snowflake_conn and snowflake_conn.is_connected():
+        sf_match = snowflake_conn.execute_query(
+            f"SELECT TECHNICIAN_ID, NAME, ROLE, SHIFT, IS_ON_CALL, SKILLS, MAX_CAPACITY, EXPERIENCE_LEVEL, STATUS "
+            f"FROM {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA WHERE TECHNICIAN_ID = %s LIMIT 1",
+            (tech_id,),
+        )
+        if sf_match:
+            row = sf_match[0]
+            raw_sk = row.get("SKILLS") or ""
+            target = {
+                "technician_id": row.get("TECHNICIAN_ID") or tech_id,
+                "username": row.get("TECHNICIAN_ID") or tech_id,
+                "full_name": row.get("NAME") or tech_id,
+                "technician_role": row.get("ROLE") or "",
+                "primary_shift": row.get("SHIFT") or "Morning (08:00 - 16:00)",
+                "on_call_status": "Active" if row.get("IS_ON_CALL") else "Standby",
+                "skill_sets": [s.strip() for s in str(raw_sk).split(",") if s.strip()],
+                "experience_level": row.get("EXPERIENCE_LEVEL") or row.get("ROLE") or "",
+                "max_capacity": int(row.get("MAX_CAPACITY") or 10),
+                "status": row.get("STATUS") or "ACTIVE",
+            }
+
     if not target:
         raise HTTPException(status_code=404, detail=f"Technician '{tech_id}' not found")
-    
+
+    if "technician_role" in update_data and update_data["technician_role"]:
+        target["technician_role"] = str(update_data["technician_role"]).strip()
     if "primary_shift" in update_data:
         target["primary_shift"] = update_data["primary_shift"]
     if "on_call_status" in update_data:
@@ -5140,10 +5550,9 @@ async def update_technician_schedule_and_skills(tech_id: str, update_data: dict,
     if "status" in update_data:
         target["status"] = update_data["status"]
 
-    # Update Snowflake SF_DATABASE.SF_SCHEMA.CTTC_MOCK_TECHNICIAN_DATA
+    # Update Snowflake caller's tenant schema CTTC_MOCK_TECHNICIAN_DATA
     if snowflake_conn and snowflake_conn.is_connected():
         try:
-            # Parse shift
             shift_str = target["primary_shift"]
             shift_start = "09:00"
             shift_end = "17:00"
@@ -5152,26 +5561,39 @@ async def update_technician_schedule_and_skills(tech_id: str, update_data: dict,
                 if len(parts) == 2:
                     shift_start = parts[0].strip()
                     shift_end = parts[1].strip()
-            
-            is_on_call = True if target["on_call_status"].lower() == "active" else False
+
+            is_on_call = True if str(target["on_call_status"]).lower() == "active" else False
+            role_val = target.get("technician_role") or target.get("experience_level") or ""
 
             upd_sql = f"""
                 UPDATE {SF_DATABASE}.{ctx.schema}.CTTC_MOCK_TECHNICIAN_DATA
-                SET SHIFT_START = %s, SHIFT_END = %s, IS_ON_CALL = %s, SPECIALIZATIONS = %s, SKILLS = %s
+                SET ROLE = COALESCE(NULLIF(%s, ''), ROLE),
+                    EXPERIENCE_LEVEL = COALESCE(NULLIF(%s, ''), EXPERIENCE_LEVEL),
+                    SHIFT = %s,
+                    SHIFT_START = %s,
+                    SHIFT_END = %s,
+                    IS_ON_CALL = %s,
+                    MAX_CAPACITY = %s,
+                    SPECIALIZATIONS = %s,
+                    SKILLS = %s
                 WHERE TECHNICIAN_ID = %s
             """
             snowflake_conn.execute_query(upd_sql, (
+                role_val,
+                target.get("experience_level") or role_val,
+                shift_str,
                 shift_start,
                 shift_end,
                 is_on_call,
+                int(target.get("max_capacity") or 10),
                 ", ".join(target["skill_sets"]),
                 ", ".join(target["skill_sets"]),
                 tech_id
             ))
         except Exception as e:
             logger.warning(f"Could not update technician in Snowflake: {e}")
-        
-    return {"status": "success", "message": "Technician schedule and skills updated", "technician": target}
+
+    return {"status": "success", "message": "Schedule, role, and skills updated", "technician": target}
 
 @app.get("/admin/reports/master-tickets")
 async def get_admin_master_tickets_report(ctx: TenantContext = Depends(_require_admin_ctx)):

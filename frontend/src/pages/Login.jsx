@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Bot, User, Wrench, ShieldCheck, Eye, EyeOff, Loader2, Building2 } from 'lucide-react';
+import { Bot, User, Wrench, Code2, ShieldCheck, Eye, EyeOff, Loader2, Building2 } from 'lucide-react';
 import useAuth from '../hooks/useAuth';
 import { authService } from '../services/authService.js';
+import { getOrgLabels } from '../utils/orgLabels.js';
 
 const DEFAULT_ORGANISATIONS = [
   { organisation_id: 'CTTC', organisation_name: 'CTTC' },
@@ -50,14 +51,14 @@ const Login = () => {
       await login({
         username: trimmedUsername,
         password: trimmedPassword,
-        role,
+        role: role === 'technician' && selectedOrganisation === '64_SQUARES' ? 'developer' : role,
         selected_organisation: selectedOrganisation,
       });
 
       // Navigate based on role
       if (role === 'user') {
         navigate('/user');
-      } else if (role === 'technician') {
+      } else if (role === 'technician' || role === 'developer') {
         navigate('/technician');
       } else if (role === 'admin') {
         navigate('/admin/dashboard');
@@ -121,6 +122,10 @@ const Login = () => {
           </div>
 
           {/* Enhanced 3-Way Role Selection */}
+          {(() => {
+            const orgLabels = getOrgLabels(selectedOrganisation);
+            const StaffIcon = orgLabels.isLkb ? Code2 : Wrench;
+            return (
           <div className="mb-6">
             <label className="block text-gray-700 mb-3 font-semibold text-base">Select Your Role</label>
             <div className="grid grid-cols-3 gap-3">
@@ -137,7 +142,7 @@ const Login = () => {
                   <User className="w-5 h-5" />
                 </div>
                 <span className={`font-medium text-sm ${role === 'user' ? 'text-[#00ABE4] font-semibold' : 'text-gray-600'
-                  }`}>Subscriber</span>
+                  }`}>{orgLabels.userRole}</span>
               </button>
 
               <button
@@ -150,10 +155,10 @@ const Login = () => {
               >
                 <div className={`p-2.5 rounded-full mb-2 ${role === 'technician' ? 'bg-[#00ABE4] text-white' : 'bg-gray-100 text-gray-600'
                   }`}>
-                  <Wrench className="w-5 h-5" />
+                  <StaffIcon className="w-5 h-5" />
                 </div>
                 <span className={`font-medium text-sm ${role === 'technician' ? 'text-[#00ABE4] font-semibold' : 'text-gray-600'
-                  }`}>Technician</span>
+                  }`}>{orgLabels.staffRole}</span>
               </button>
 
               <button
@@ -169,10 +174,12 @@ const Login = () => {
                   <ShieldCheck className="w-5 h-5" />
                 </div>
                 <span className={`font-medium text-sm ${role === 'admin' ? 'text-[#00ABE4] font-semibold' : 'text-gray-600'
-                  }`}>Admin </span>
+                  }`}>Admin</span>
               </button>
             </div>
           </div>
+            );
+          })()}
 
           {/* Enhanced Username Field with Floating Label */}
           <div className="relative">

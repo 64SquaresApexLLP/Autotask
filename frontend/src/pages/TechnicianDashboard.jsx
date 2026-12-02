@@ -8,10 +8,12 @@ import useAuth from '../hooks/useAuth';
 import { ticketService } from '../services/ticketService.js';
 import { technicianService } from '../services/technicianService.js';
 import { calculateTicketSla } from '../components/MttrCard';
+import { getOrgLabels } from '../utils/orgLabels.js';
 
 
 const TechnicianDashboard = () => {
   const { user } = useAuth();
+  const orgLabels = getOrgLabels(user);
   const navigate = useNavigate();
   const [dashboardData, setDashboardData] = useState({
     myTickets: [],
@@ -137,11 +139,15 @@ const TechnicianDashboard = () => {
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between bg-white rounded-xl shadow-sm border border-gray-200 p-5 lg:p-6 gap-4">
               <div className="flex items-center space-x-3.5">
                 <div className="w-12 h-12 rounded-xl bg-blue-50 text-[#00ABE4] flex items-center justify-center text-2xl shadow-xs border border-blue-100 flex-shrink-0">
-                  🔧
+                  {orgLabels.isLkb ? '💻' : '🔧'}
                 </div>
                 <div>
                   <h1 className="text-xl lg:text-2xl font-bold text-gray-800">Welcome back, {user?.full_name || user?.username}!</h1>
-                  <p className="text-gray-600 text-sm mt-0.5">Here's your current workload and active dispatch queue</p>
+                  <p className="text-gray-600 text-sm mt-0.5">
+                    {orgLabels.isLkb
+                      ? "Here's your Matterhorn & Ontologics developer queue and active workload"
+                      : "Here's your current workload and active dispatch queue"}
+                  </p>
                 </div>
               </div>
               <div className="flex items-center gap-3">

@@ -6,9 +6,12 @@ import ResolutionView from '../components/ResolutionView';
 import { ticketService } from '../services/ticketService.js';
 import { ApiError } from '../services/api.js';
 import useAuth from '../hooks/useAuth';
+import { getOrgLabels } from '../utils/orgLabels';
 
 const TrackStatus = () => {
   const { user } = useAuth();
+  const orgLabels = getOrgLabels(user);
+  const isLkbClient = orgLabels.isLkb && String(user?.role || '').toLowerCase() === 'user';
   const [tickets, setTickets] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -289,7 +292,18 @@ const TrackStatus = () => {
                               </div>
 
                               <div>
-                                <ResolutionView resolution={ticket.resolution} initialTab="subscriber" />
+                                {isLkbClient ? (
+                                  ticket.resolution ? (
+                                    <div className="bg-emerald-50/70 rounded-lg border border-emerald-200 p-3.5 text-sm text-emerald-950 whitespace-pre-line">
+                                      <div className="font-bold text-emerald-900 mb-1">Developer Resolution Response</div>
+                                      {ticket.resolution}
+                                    </div>
+                                  ) : (
+                                    <p className="text-xs text-gray-500 italic">Assigned to the LKB development/support team. You will receive an email once resolved.</p>
+                                  )
+                                ) : (
+                                  <ResolutionView resolution={ticket.resolution} initialTab="subscriber" />
+                                )}
                               </div>
                             </div>
                           )}

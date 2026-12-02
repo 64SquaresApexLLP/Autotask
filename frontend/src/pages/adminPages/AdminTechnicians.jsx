@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { 
   Wrench, 
+  Code2,
   Plus, 
   Trash2, 
   Edit, 
@@ -24,8 +25,10 @@ import {
 import Header from '../../components/Header';
 import Sidebar from '../../components/Sidebar';
 import { adminService } from '../../services/adminService';
+import useAuth from '../../hooks/useAuth';
+import { getOrgLabels, LKB_SKILLS, LKB_DEVELOPER_ROLES } from '../../utils/orgLabels';
 
-const AVAILABLE_SKILLS = [
+const CTTC_AVAILABLE_SKILLS = [
   'Network Routing & EVPN',
   'Optical & Fiber Trunks',
   'Hardware Diagnostics',
@@ -46,6 +49,15 @@ const SHIFT_OPTIONS = [
 ];
 
 const AdminTechnicians = () => {
+  const { user } = useAuth();
+  const orgLabels = getOrgLabels(user);
+  const AVAILABLE_SKILLS = orgLabels.isLkb ? LKB_SKILLS : CTTC_AVAILABLE_SKILLS;
+  const StaffIcon = orgLabels.isLkb ? Code2 : Wrench;
+  const defaultRoleTitle = orgLabels.isLkb ? 'Full Stack Dev' : 'L2 Specialist';
+  const defaultSkills = orgLabels.isLkb
+    ? ['Matterhorn Platform', 'Ontologics & Knowledge Graph']
+    : ['Network Routing & EVPN', 'Hardware Diagnostics'];
+
   const [technicians, setTechnicians] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -66,11 +78,11 @@ const AdminTechnicians = () => {
     full_name: '',
     email: '',
     phone_number: '',
-    technician_role: 'L2 Specialist',
+    technician_role: defaultRoleTitle,
     primary_shift: 'Morning (08:00 - 16:00)',
     on_call_status: 'Standby',
-    experience_level: 'L2 Specialist',
-    skill_sets: ['Network Routing & EVPN', 'Hardware Diagnostics'],
+    experience_level: defaultRoleTitle,
+    skill_sets: defaultSkills,
     max_capacity: 10
   });
 
@@ -123,9 +135,9 @@ const AdminTechnicians = () => {
       setSuccessMessage('');
       const res = await adminService.createTechnician(newTechForm);
       if (res?.snowflake_persisted === false) {
-        setError(res.message || 'Technician saved in session only — Snowflake DB is disconnected.');
+        setError(res.message || `${orgLabels.staffRole} saved in session only — Snowflake DB is disconnected.`);
       } else {
-        setSuccessMessage(res?.message || `Technician ${newTechForm.full_name} added successfully!`);
+        setSuccessMessage(res?.message || `${orgLabels.staffRole} ${newTechForm.full_name} added successfully!`);
       }
       setShowAddModal(false);
       setShowPassword(false);
@@ -135,23 +147,23 @@ const AdminTechnicians = () => {
         full_name: '',
         email: '',
         phone_number: '',
-        technician_role: 'L2 Specialist',
+        technician_role: defaultRoleTitle,
         primary_shift: 'Morning (08:00 - 16:00)',
         on_call_status: 'Standby',
-        experience_level: 'L2 Specialist',
-        skill_sets: ['Network Routing & EVPN', 'Hardware Diagnostics'],
+        experience_level: defaultRoleTitle,
+        skill_sets: defaultSkills,
         max_capacity: 10
       });
       loadTechnicians(true, true);
     } catch (err) {
-      setError(err.message || 'Failed to add technician.');
+      setError(err.message || `Failed to add ${orgLabels.staffRole.toLowerCase()}.`);
     } finally {
       setLoading(false);
     }
   };
 
   const handleDeleteTechnician = async (techId, techName) => {
-    if (!window.confirm(`Are you sure you want to remove technician ${techName}?`)) return;
+    if (!window.confirm(`Are you sure you want to remove ${orgLabels.staffRole.toLowerCase()} ${techName}?`)) return;
 
     try {
       setLoading(true);
@@ -168,9 +180,10 @@ const AdminTechnicians = () => {
   const openScheduleModal = (tech) => {
     setSelectedTech(tech);
     setScheduleForm({
+      technician_role: tech.technician_role || defaultRoleTitle,
       primary_shift: tech.primary_shift || 'Morning (08:00 - 16:00)',
       on_call_status: tech.on_call_status || 'Standby',
-      experience_level: tech.experience_level || 'L2 Specialist',
+      experience_level: tech.experience_level || defaultRoleTitle,
       max_capacity: tech.max_capacity || 10,
       skill_sets: Array.isArray(tech.skill_sets) ? [...tech.skill_sets] : []
     });
@@ -234,16 +247,18 @@ const AdminTechnicians = () => {
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between bg-white rounded-xl shadow-sm border border-gray-200 p-5 lg:p-6 gap-4">
               <div className="flex items-center space-x-3.5">
                 <div className="w-12 h-12 rounded-xl bg-gradient-to-tr from-amber-500 to-amber-600 text-white flex items-center justify-center shadow-md flex-shrink-0">
-                  <Wrench className="w-6 h-6" />
+                  <StaffIcon className="w-6 h-6" />
                 </div>
-                {/* <div>
+                <div>
                   <h1 className="text-xl lg:text-2xl font-bold text-gray-800 tracking-tight">
-                    Technician Shifts & Skillsets
+                    {orgLabels.staffRolePlural} & Skillsets
                   </h1>
                   <p className="text-gray-600 text-sm mt-0.5">
-                    Schedule working shifts, on-call rotations, skill credentials, and maximum workload capacities.
+                    {orgLabels.isLkb
+                      ? 'Manage LKB Matterhorn & Ontologics developers, working shifts, skillsets, and ticket capacities.'
+                      : 'Schedule working shifts, on-call rotations, skill credentials, and maximum workload capacities.'}
                   </p>
-                </div> */}
+                </div>
               </div>
 
               <div className="flex items-center space-x-3">
@@ -252,7 +267,7 @@ const AdminTechnicians = () => {
                   className="flex items-center space-x-2 bg-[#00ABE4] hover:bg-[#0095c8] text-white px-4 py-2.5 rounded-lg text-sm font-medium transition-colors shadow-sm cursor-pointer"
                 >
                   <UserPlus className="w-4 h-4" />
-                  <span>Add Technician</span>
+                  <span>Add {orgLabels.staffRole}</span>
                 </button>
 
                 <button
@@ -436,7 +451,7 @@ const AdminTechnicians = () => {
                   <div className="flex items-center justify-between border-b border-gray-100 pb-3">
                     <h3 className="text-lg font-bold text-gray-900 flex items-center gap-2">
                       <UserPlus className="w-5 h-5 text-[#00ABE4]" />
-                      Add New Technician
+                      Add New {orgLabels.staffRole}
                     </h3>
                     <button onClick={() => { setShowAddModal(false); setShowPassword(false); }} className="text-gray-400 hover:text-gray-600">
                       <X className="w-5 h-5" />
@@ -453,7 +468,7 @@ const AdminTechnicians = () => {
                           value={newTechForm.username}
                           onChange={(e) => setNewTechForm({ ...newTechForm, username: e.target.value })}
                           className="w-full text-sm border border-gray-300 rounded-lg p-2.5 focus:ring-2 focus:ring-[#00ABE4] focus:outline-none"
-                          placeholder="e.g. tech_sarah"
+                          placeholder={orgLabels.isLkb ? 'e.g. dev_alex' : 'e.g. tech_sarah'}
                         />
                       </div>
                       <div>
@@ -513,6 +528,21 @@ const AdminTechnicians = () => {
                         />
                       </div>
                     </div>
+
+                    {orgLabels.isLkb && (
+                      <div>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">Developer Role *</label>
+                        <select
+                          value={newTechForm.technician_role}
+                          onChange={(e) => setNewTechForm({ ...newTechForm, technician_role: e.target.value, experience_level: e.target.value })}
+                          className="w-full text-sm border border-gray-300 rounded-lg p-2.5 focus:ring-2 focus:ring-[#00ABE4] focus:outline-none bg-white"
+                        >
+                          {LKB_DEVELOPER_ROLES.map((r, idx) => (
+                            <option key={idx} value={r}>{r}</option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-2 gap-3">
                       <div>
@@ -578,7 +608,7 @@ const AdminTechnicians = () => {
                         disabled={loading}
                         className="px-5 py-2 text-sm bg-[#00ABE4] hover:bg-[#0095c8] text-white font-medium rounded-lg shadow-sm transition-colors cursor-pointer"
                       >
-                        Save Technician
+                        Save {orgLabels.staffRole}
                       </button>
                     </div>
                   </form>
@@ -601,6 +631,21 @@ const AdminTechnicians = () => {
                   </div>
 
                   <form onSubmit={handleUpdateSchedule} className="space-y-4">
+                    {orgLabels.isLkb && (
+                      <div>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">Developer Role</label>
+                        <select
+                          value={scheduleForm.technician_role || defaultRoleTitle}
+                          onChange={(e) => setScheduleForm({ ...scheduleForm, technician_role: e.target.value, experience_level: e.target.value })}
+                          className="w-full text-sm border border-gray-300 rounded-lg p-2.5 focus:ring-2 focus:ring-[#00ABE4] focus:outline-none bg-white"
+                        >
+                          {LKB_DEVELOPER_ROLES.map((r, idx) => (
+                            <option key={idx} value={r}>{r}</option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
                     <div>
                       <label className="block text-xs font-semibold text-gray-700 mb-1">Primary Shift</label>
                       <select
@@ -642,7 +687,7 @@ const AdminTechnicians = () => {
                     </div>
 
                     <div>
-                      <label className="block text-xs font-semibold text-gray-700 mb-2">Technician Skills</label>
+                      <label className="block text-xs font-semibold text-gray-700 mb-2">{orgLabels.staffRole} Skills</label>
                       <div className="flex flex-wrap gap-2">
                         {AVAILABLE_SKILLS.map((skill, sIdx) => {
                           const isSelected = (scheduleForm.skill_sets || []).includes(skill);

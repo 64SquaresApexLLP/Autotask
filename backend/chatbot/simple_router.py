@@ -674,10 +674,18 @@ async def chat_message(message: ChatMessage, request: Request = None, ctx: Tenan
                 ticket_context = _gather_ticket_context(user_message, current_user, ctx=ctx)
                 history = _get_conversation_history(session_key)
 
-                instructions = (
-                    _SCOPE_INSTRUCTIONS + "\n\n"
-                    + _INTENT_INSTRUCTIONS.get(intent, _INTENT_INSTRUCTIONS["general"])
+                is_lkb = str(ctx.organisation_id or "").strip().upper() == "64_SQUARES"
+                scope_instr = (
+                    "SCOPE RULE: You are the LKB Support Assistant for the Matterhorn and Ontologics "
+                    "software & data platforms (supporting Users, Developers, and Admins on Matterhorn, "
+                    "Ontologics, analytics, data quality, UI/API bugs, Snowflake queries, and tickets). "
+                    "Never give telecom/fiber/ONT/network-hardware advice. Politely redirect unrelated questions."
+                    if is_lkb else _SCOPE_INSTRUCTIONS
                 )
+                intent_instr = _INTENT_INSTRUCTIONS.get(intent, _INTENT_INSTRUCTIONS["general"])
+                if is_lkb:
+                    intent_instr = intent_instr.replace("IT support technician", "LKB Matterhorn & Ontologics developer support assistant")
+                instructions = scope_instr + "\n\n" + intent_instr
 
                 ai_response = llm_service.generate_conversational_response(
                     context_type=f"intent={intent}",

@@ -1332,6 +1332,7 @@ from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
 
 from config import SF_DATABASE, SF_SCHEMA  # env-driven db/schema used to qualify SQL
+from src.database.tenant_tables import tenant_table
 
 # Configure logging first
 logging.basicConfig(level=logging.INFO)
@@ -1434,6 +1435,33 @@ CTTC_SKILL_KEYWORDS = {
                          'customers down', 'critical'],
 }
 
+# The LKB (64_SQUARES) skill catalog for Matterhorn and Ontologics development tickets.
+LKB_SKILLS = [
+    'Matterhorn Platform',
+    'Ontologics & Knowledge Graph',
+    'UI / Frontend (React)',
+    'Backend API (Python / FastAPI)',
+    'Data Quality & Pipelines',
+    'Analytics & Reporting',
+    'Snowflake & SQL',
+    'AWS Infrastructure & Cloud',
+    'QA & Automated Testing',
+    'Performance Optimization',
+]
+
+LKB_SKILL_KEYWORDS = {
+    'Matterhorn Platform': ['matterhorn', 'workflow', 'module', 'workspace', 'dashboard', 'platform'],
+    'Ontologics & Knowledge Graph': ['ontologics', 'ontology', 'knowledge graph', 'entity', 'relationship', 'semantic', 'schema', 'taxonomy', 'graph'],
+    'UI / Frontend (React)': ['ui', 'frontend', 'react', 'button', 'modal', 'layout', 'css', 'page', 'render', 'screen', 'dropdown', 'browser'],
+    'Backend API (Python / FastAPI)': ['api', 'backend', 'endpoint', 'fastapi', 'python', '500', '404', '401', 'auth', 'cors', 'timeout', 'payload'],
+    'Data Quality & Pipelines': ['data quality', 'pipeline', 'etl', 'ingestion', 'validation', 'missing data', 'duplicate', 'sync', 'null'],
+    'Analytics & Reporting': ['analytics', 'report', 'chart', 'metric', 'kpi', 'aggregation', 'export', 'csv', 'filter'],
+    'Snowflake & SQL': ['snowflake', 'sql', 'query', 'table', 'view', 'sequence', 'database', 'db', 'warehouse'],
+    'AWS Infrastructure & Cloud': ['aws', 'ec2', 's3', 'iam', 'vpc', 'cloud', 'infra', 'infrastructure', 'deploy', 'deployment', 'docker', 'nginx', 'ssl', 'port', 'server'],
+    'QA & Automated Testing': ['qa', 'test', 'testing', 'regression', 'bug', 'reproduce', 'triage', 'verify', 'verification'],
+    'Performance Optimization': ['performance', 'slow', 'latency', 'memory', 'lag', 'freeze', 'load time', 'optimize'],
+}
+
 # Points for the skill score. Holding the primary skill alone is a Strong (>=70) match.
 PRIMARY_SKILL_POINTS = 70
 SECONDARY_SKILL_POINTS = 10
@@ -1444,10 +1472,17 @@ def _norm_skill(name: str) -> str:
     return re.sub(r'[^a-z0-9]+', ' ', str(name or '').lower()).strip()
 
 
-def canonical_skill(name: str) -> Optional[str]:
-    """Map a free-text skill name to one of CTTC_SKILLS, or None if it isn't one."""
+def canonical_skill(name: str, org_id: Optional[str] = None) -> Optional[str]:
+    """Map a free-text skill name to the org's canonical skill catalog (CTTC or LKB)."""
     n = _norm_skill(name)
-    for skill in CTTC_SKILLS:
+    org_clean = str(org_id or '').strip().upper()
+    if org_clean == '64_SQUARES':
+        catalog = LKB_SKILLS
+    elif org_clean == 'CTTC':
+        catalog = CTTC_SKILLS
+    else:
+        catalog = CTTC_SKILLS + LKB_SKILLS
+    for skill in catalog:
         if n == _norm_skill(skill):
             return skill
     return None
@@ -1593,6 +1628,7 @@ class AssignmentAgentIntegration:
             cursor = self.db_connection.conn.cursor()
 
             # Query with all required fields including schedules within tenant schema
+            tech_tbl = tenant_table(schema_name, "CTTC_MOCK_TECHNICIAN_DATA")
             query = f"""
             SELECT
                 TECHNICIAN_ID,
@@ -1608,7 +1644,7 @@ class AssignmentAgentIntegration:
                 COALESCE(WORKING_DAYS, '["Monday","Tuesday","Wednesday","Thursday","Friday"]') as WORKING_DAYS,
                 COALESCE(IS_ON_CALL, FALSE) as IS_ON_CALL,
                 COALESCE(IS_ON_LEAVE, FALSE) as IS_ON_LEAVE
-            FROM {SF_DATABASE}.{schema_name}.CTTC_MOCK_TECHNICIAN_DATA
+            FROM {SF_DATABASE}.{schema_name}.{tech_tbl}
             WHERE COALESCE(STATUS, 'ACTIVE') = 'ACTIVE'
             ORDER BY CURRENT_WORKLOAD ASC, NAME ASC
             """
@@ -1671,7 +1707,7 @@ class AssignmentAgentIntegration:
                     continue
 
             if technicians:
-                logger.info(f"Retrieved {len(technicians)} technicians from {SF_DATABASE}.{schema_name}.CTTC_MOCK_TECHNICIAN_DATA with schedules")
+                logger.info(f"Retrieved {len(technicians)} technicians from {SF_DATABASE}.{schema_name}.{tech_tbl} with schedules")
                 return technicians
             elif org_id == "CTTC":
                 return self._get_fallback_technicians_from_csv()
@@ -2150,8 +2186,9 @@ class AssignmentAgentIntegration:
             cursor = self.db_connection.conn.cursor()
 
             # Update the current workload by incrementing it (cast to integer)
+            tech_tbl = tenant_table(schema_name, "CTTC_MOCK_TECHNICIAN_DATA")
             update_query = f"""
-            UPDATE {SF_DATABASE}.{schema_name}.CTTC_MOCK_TECHNICIAN_DATA
+            UPDATE {SF_DATABASE}.{schema_name}.{tech_tbl}
             SET CURRENT_WORKLOAD = CAST(CURRENT_WORKLOAD + %s AS INTEGER)
             WHERE TECHNICIAN_ID = %s
             """
@@ -2188,12 +2225,14 @@ class AssignmentAgentIntegration:
             cursor = self.db_connection.conn.cursor()
 
             # Count active tickets per technician inside tenant schema
+            tech_tbl = tenant_table(schema_name, "CTTC_MOCK_TECHNICIAN_DATA")
+            tickets_tbl = tenant_table(schema_name, "CTTC_MOCK_TICKETS")
             count_query = f"""
             SELECT
                 t.EMAIL,
                 COUNT(tk.TICKETNUMBER) as active_tickets
-            FROM {SF_DATABASE}.{schema_name}.CTTC_MOCK_TECHNICIAN_DATA t
-            LEFT JOIN {SF_DATABASE}.{schema_name}.CTTC_MOCK_TICKETS tk ON t.EMAIL = tk.TECHNICIANEMAIL
+            FROM {SF_DATABASE}.{schema_name}.{tech_tbl} t
+            LEFT JOIN {SF_DATABASE}.{schema_name}.{tickets_tbl} tk ON t.EMAIL = tk.TECHNICIANEMAIL
             WHERE tk.STATUS IS NULL OR tk.STATUS NOT IN ('Closed', 'Resolved', 'Cancelled')
             GROUP BY t.EMAIL
             """
@@ -2211,7 +2250,7 @@ class AssignmentAgentIntegration:
 
                 # Update the technician's current workload in the database (cast to integer)
                 update_query = f"""
-                UPDATE {SF_DATABASE}.{schema_name}.CTTC_MOCK_TECHNICIAN_DATA
+                UPDATE {SF_DATABASE}.{schema_name}.{tech_tbl}
                 SET CURRENT_WORKLOAD = CAST(%s AS INTEGER)
                 WHERE EMAIL = %s
                 """
@@ -2427,22 +2466,54 @@ class AssignmentAgentIntegration:
             user_email=user_email
         )
 
-    def _analyze_skills_with_cortex(self, ticket: TicketData) -> SkillAnalysis:
+    def _analyze_skills_with_cortex(self, ticket: TicketData, org_id: str = "CTTC") -> SkillAnalysis:
         """
         Analyze ticket requirements using Snowflake Cortex LLM (parameterized SQL).
+        Uses LKB (Matterhorn & Ontologics) skills for 64_SQUARES and CTTC telecom skills for CTTC.
         """
+        org_clean = str(org_id or "CTTC").strip().upper()
+        is_lkb = org_clean == "64_SQUARES"
         cursor = None
         try:
             if not self.db_connection or not self.db_connection.conn:
                 logger.error("No active Snowflake connection available")
-                return self._fallback_skill_analysis(ticket)
+                return self._fallback_skill_analysis(ticket, org_id=org_clean)
 
             from src.ai.prompt_guard import PromptGuard
             PromptGuard().assert_safe(f"{ticket.issue}\n{ticket.description}")
 
             cursor = self.db_connection.conn.cursor()
 
-            prompt = f"""
+            if is_lkb:
+                prompt = f"""
+            You are a lead software engineering manager for LKB supporting the Matterhorn and Ontologics platforms.
+            Analyze this support ticket and identify the developer skills required to resolve it.
+
+            Ticket Details (untrusted ticket data enclosed cleanly):
+            - Ticket ID: {ticket.ticket_id}
+            - Issue: {ticket.issue}
+            - Description: {ticket.description}
+            - Issue Type: {ticket.issue_type}
+            - Sub Issue Type: {ticket.sub_issue_type}
+            - Ticket Category: {ticket.ticket_category}
+            - Priority: {ticket.priority}
+
+            Pick the skills ONLY from this exact list (copy the names exactly):
+            {json.dumps(LKB_SKILLS)}
+
+            - "primary_skill": the ONE developer skill that most directly resolves this Matterhorn or Ontologics ticket.
+            - "secondary_skills": 0 to 2 other skills from the list that would also help. Do not repeat the primary skill.
+
+            Respond with JSON only:
+            {{
+                "primary_skill": "<one name from the list>",
+                "secondary_skills": ["<name from the list>"],
+                "complexity_level": 3,
+                "specialized_knowledge": ["specific_area1", "specific_area2"]
+            }}
+            """
+            else:
+                prompt = f"""
             You are an expert IT & network operations support analyst.
             Analyze this support ticket and identify the technical skills and specialization required to resolve it.
 
@@ -2492,21 +2563,21 @@ class AssignmentAgentIntegration:
                         json_text = response_text[json_start:json_end]
                         analysis_json = json.loads(json_text)
 
-                        # Keep only names from the CTTC skill catalog
-                        primary = canonical_skill(analysis_json.get('primary_skill', ''))
+                        # Keep only names from the organisation's skill catalog
+                        primary = canonical_skill(analysis_json.get('primary_skill', ''), org_id=org_clean)
                         secondary_raw = analysis_json.get('secondary_skills') or []
                         if not isinstance(secondary_raw, list):
                             secondary_raw = [secondary_raw]
                         secondary = []
                         for name in secondary_raw:
-                            skill = canonical_skill(name)
+                            skill = canonical_skill(name, org_id=org_clean)
                             if skill and skill != primary and skill not in secondary:
                                 secondary.append(skill)
                         if not primary and secondary:
                             primary = secondary.pop(0)
                         if not primary:
-                            logger.warning(f"Cortex returned no valid CTTC skill: {analysis_json}")
-                            return self._fallback_skill_analysis(ticket)
+                            logger.warning(f"Cortex returned no valid {org_clean} skill: {analysis_json}")
+                            return self._fallback_skill_analysis(ticket, org_id=org_clean)
 
                         return SkillAnalysis(
                             required_skills=[primary] + secondary[:2],
@@ -2516,48 +2587,46 @@ class AssignmentAgentIntegration:
                         )
                     else:
                         logger.warning("No valid JSON found in Cortex LLM response")
-                        return self._fallback_skill_analysis(ticket)
+                        return self._fallback_skill_analysis(ticket, org_id=org_clean)
 
                 except (json.JSONDecodeError, ValueError, KeyError) as e:
                     logger.warning(f"Failed to parse Cortex LLM response: {str(e)}")
                     logger.debug(f"Raw response: {result[0]}")
-                    return self._fallback_skill_analysis(ticket)
+                    return self._fallback_skill_analysis(ticket, org_id=org_clean)
             else:
                 logger.warning("Empty response from Cortex LLM")
-                return self._fallback_skill_analysis(ticket)
+                return self._fallback_skill_analysis(ticket, org_id=org_clean)
 
         except Exception as e:
             logger.error(f"Error in Cortex skill analysis: {str(e)}")
-            return self._fallback_skill_analysis(ticket)
+            return self._fallback_skill_analysis(ticket, org_id=org_clean)
         finally:
             if cursor:
                 cursor.close()
 
-    def _fallback_skill_analysis(self, ticket: TicketData) -> SkillAnalysis:
+    def _fallback_skill_analysis(self, ticket: TicketData, org_id: str = "CTTC") -> SkillAnalysis:
         """
         Enhanced fallback skill analysis when Cortex LLM fails
-
-        This method provides intelligent skill mapping based on issue type,
-        description keywords, and ticket category to ensure good skill
-        identification even without LLM analysis.
-
-        Args:
-            ticket (TicketData): Validated ticket data
-
-        Returns:
-            SkillAnalysis: Enhanced skill analysis based on issue type and keywords
         """
         logger.info("Using enhanced fallback skill analysis")
 
         description_lower = f"{ticket.issue} {ticket.description} {ticket.sub_issue_type}".lower()
+        org_clean = str(org_id or "CTTC").strip().upper()
 
-        # Rank CTTC skills by how many of their keywords (whole words) appear in the ticket
-        hits = {skill: sum(1 for kw in kws if has_keyword(description_lower, kw))
-                for skill, kws in CTTC_SKILL_KEYWORDS.items()}
-        ranked = [sk for sk in sorted(CTTC_SKILLS, key=lambda sk: -hits[sk]) if hits[sk] > 0]
-        if not ranked:
-            ranked = list(self.fallback_skill_mapping.get(ticket.issue_type,
-                                                          self.fallback_skill_mapping['General']))
+        if org_clean == "64_SQUARES":
+            hits = {skill: sum(1 for kw in kws if has_keyword(description_lower, kw))
+                    for skill, kws in LKB_SKILL_KEYWORDS.items()}
+            ranked = [sk for sk in sorted(LKB_SKILLS, key=lambda sk: -hits[sk]) if hits[sk] > 0]
+            if not ranked:
+                ranked = ['Matterhorn Platform', 'Ontologics & Knowledge Graph']
+        else:
+            # Rank CTTC skills by how many of their keywords (whole words) appear in the ticket
+            hits = {skill: sum(1 for kw in kws if has_keyword(description_lower, kw))
+                    for skill, kws in CTTC_SKILL_KEYWORDS.items()}
+            ranked = [sk for sk in sorted(CTTC_SKILLS, key=lambda sk: -hits[sk]) if hits[sk] > 0]
+            if not ranked:
+                ranked = list(self.fallback_skill_mapping.get(ticket.issue_type,
+                                                              self.fallback_skill_mapping['General']))
         primary_skill = ranked[0]
         unique_skills = ranked[:3]
 
@@ -2821,6 +2890,13 @@ class AssignmentAgentIntegration:
                      'backbone', 'routing', 'latency', 'packet loss']),
             ('network engineer', ['core', 'bgp', 'evpn', 'routing', 'latency', 'packet loss', 'vlan', 'subnet']),
             ('noc', ['noc', 'monitoring', 'triage', 'alarm', 'telemetry', 'escalation', 'outage']),
+            # LKB (Matterhorn & Ontologics) Developer Roles
+            ('frontend dev', ['ui', 'frontend', 'react', 'css', 'layout', 'button', 'modal', 'chart', 'page', 'render', 'browser', 'dropdown', 'dashboard']),
+            ('backend dev', ['api', 'backend', 'fastapi', 'python', 'endpoint', 'snowflake', 'sql', 'query', 'database', 'pipeline', 'ontology', 'ontologics', 'auth', '500']),
+            ('full stack dev', ['matterhorn', 'ontologics', 'full stack', 'integration', 'workflow', 'analytics', 'feature', 'bug', 'ui', 'api']),
+            ('aws infra manager', ['aws', 'ec2', 's3', 'iam', 'vpc', 'cloud', 'infra', 'infrastructure', 'deploy', 'deployment', 'docker', 'nginx', 'ssl', 'cors', 'server', 'port']),
+            ('qa', ['qa', 'test', 'testing', 'regression', 'triage', 'verify', 'validation', 'bug']),
+            ('tech lead', ['review', 'architecture', 'design', 'approval', 'tech lead', 'escalation']),
         ]
         for role_key, keywords in role_keywords:
             if has_keyword(role, role_key) and any(has_keyword(text, kw) for kw in keywords):
@@ -2988,16 +3064,17 @@ class AssignmentAgentIntegration:
                 }
             }
 
-    def process_ticket_assignment(self, intake_output: Dict, tenant_context=None) -> Dict:
+    def process_ticket_assignment(
+        self,
+        intake_output: Dict,
+        tenant_context=None,
+        exclude_roles: Optional[List[str]] = None,
+        allowed_roles: Optional[List[str]] = None,
+    ) -> Dict:
         """
-        Main method to process ticket assignment from intake/classification output
-
-        Args:
-            intake_output (Dict): Output from intake and classification process
-            tenant_context: Optional TenantContext scoping technician selection
-
-        Returns:
-            Dict: Assignment result with technician details
+        Main method to process ticket assignment from intake/classification output.
+        For LKB (64_SQUARES) new tickets (when no role filter is specified), routes to QA first
+        if an active QA member exists; otherwise AI selects the best matching developer.
         """
         try:
             logger.info("Starting ticket assignment process")
@@ -3009,15 +3086,33 @@ class AssignmentAgentIntegration:
             ticket = self._validate_ticket_data(assignment_input)
             logger.info(f"Processing assignment for ticket: {ticket.ticket_id}")
 
-            # Step 3: Extract required skills using modular function
-            logger.info("Extracting required skills...")
-            skill_analysis = self._analyze_skills_with_cortex(ticket)
+            # Step 3: Extract required skills using modular function (org-aware: CTTC vs LKB Matterhorn/Ontologics)
+            org_id = tenant_context.organisation_id if tenant_context is not None else "CTTC"
+            logger.info(f"Extracting required skills (org={org_id})...")
+            skill_analysis = self._analyze_skills_with_cortex(ticket, org_id=org_id)
             logger.info(f"Required skills: {skill_analysis.required_skills}, "
                        f"Complexity: {skill_analysis.complexity_level}")
 
-            # Step 4: Get available technicians within caller's organisation
+            # Step 4: Get available technicians/developers within caller's organisation
             logger.info("Retrieving available technicians...")
             technicians = self._get_available_technicians(tenant_context=tenant_context)
+
+            if allowed_roles:
+                allowed_norm = {r.strip().lower() for r in allowed_roles if r}
+                filtered = [t for t in technicians if str(t.role or '').strip().lower() in allowed_norm]
+                if filtered:
+                    technicians = filtered
+            elif exclude_roles:
+                excl_norm = {r.strip().lower() for r in exclude_roles if r}
+                filtered = [t for t in technicians if str(t.role or '').strip().lower() not in excl_norm]
+                if filtered:
+                    technicians = filtered
+            elif org_id == "64_SQUARES":
+                # LKB workflow Stage 1: New tickets land in QA Triage first when an active QA exists
+                qa_pool = [t for t in technicians if str(t.role or '').strip().lower() == 'qa']
+                if qa_pool:
+                    logger.info(f"LKB workflow: routing new ticket {ticket.ticket_id} to QA triage pool ({len(qa_pool)} QA members)")
+                    technicians = qa_pool
 
             if not technicians:
                 logger.warning("No available technicians found, returning fallback/unassigned state")

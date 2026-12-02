@@ -4,6 +4,8 @@ import {
   FileCheck2, Loader2, CheckCircle2, ChevronDown, ChevronUp
 } from 'lucide-react';
 import ResolutionView from './ResolutionView';
+import useAuth from '../hooks/useAuth';
+import { getOrgLabels } from '../utils/orgLabels';
 
 const priorityColors = {
   low: 'bg-green-100 text-green-800',
@@ -18,11 +20,11 @@ const priorityColors = {
  * value rendered here comes from the backend's actual AI workflow output -
  * nothing here is invented on the frontend.
  */
-const buildSteps = (submitted, result) => {
+const buildSteps = (submitted, result, hideAiSolutionForClient = false) => {
   const metadata = result?.extracted_metadata || {};
   const similar = result?.similar_tickets || [];
 
-  return [
+  const allSteps = [
     {
       key: 'received',
       icon: Inbox,
@@ -140,11 +142,17 @@ const buildSteps = (submitted, result) => {
       render: () => (
         <div className="grid grid-cols-2 gap-2 text-sm">
           <InfoRow label="Ticket #" value={result.id} />
-          <InfoRow label="Status" value="Created" />
+          <InfoRow label="Status" value={hideAiSolutionForClient ? 'Submitted to Support Team' : 'Created'} />
         </div>
       ),
     },
   ];
+
+  // LKB clients do NOT see internal AI-generated solutions or internal similar-ticket matches
+  if (hideAiSolutionForClient) {
+    return allSteps.filter((s) => ['received', 'priority', 'assignment', 'final'].includes(s.key));
+  }
+  return allSteps;
 };
 
 const InfoRow = ({ label, value }) => (
@@ -162,10 +170,13 @@ const InfoRow = ({ label, value }) => (
  * every value shown is the actual backend response, not simulated.
  */
 const AiPipelineModal = ({ submitted, result, onClose }) => {
+  const { user } = useAuth();
+  const orgLabels = getOrgLabels(user);
+  const hideAiForLkbClient = orgLabels.isLkb && String(user?.role || '').toLowerCase() === 'user';
   const [revealCount, setRevealCount] = useState(0);
   const [expandedStep, setExpandedStep] = useState(null);
 
-  const steps = result ? buildSteps(submitted, result) : [];
+  const steps = result ? buildSteps(submitted, result, hideAiForLkbClient) : [];
 
   useEffect(() => {
     if (!result) return undefined;

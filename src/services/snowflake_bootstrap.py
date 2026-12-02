@@ -15,6 +15,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from src.database.tenant_tables import tenant_table
 
 logger = logging.getLogger("autotask.snowflake.bootstrap")
 
@@ -103,14 +104,16 @@ def _migrate_legacy_public_to_cttc_if_empty(conn: Any, db_clean: str, summary: D
         with raw_conn.cursor() as cur:
             # 1) Ensure full lifecycle/MTTR columns exist on both CTTC and ORG_64SQUARES
             for target_schema in ("CTTC", "ORG_64SQUARES"):
+                t_active = tenant_table(target_schema, "CTTC_MOCK_TICKETS")
+                t_closed = tenant_table(target_schema, "CTTC_MOCK_CLOSED_TICKETS")
                 for col_sql in (
-                    f"ALTER TABLE {db_clean}.{target_schema}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS TIME_SPENT_HOURS NUMBER(8,2)",
-                    f"ALTER TABLE {db_clean}.{target_schema}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS ACKNOWLEDGED_AT TIMESTAMP_NTZ",
-                    f"ALTER TABLE {db_clean}.{target_schema}.CTTC_MOCK_TICKETS ADD COLUMN IF NOT EXISTS ARRIVED_AT TIMESTAMP_NTZ",
-                    f"ALTER TABLE {db_clean}.{target_schema}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS TIME_SPENT_HOURS NUMBER(8,2)",
-                    f"ALTER TABLE {db_clean}.{target_schema}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS ASSIGNED_AT TIMESTAMP_NTZ",
-                    f"ALTER TABLE {db_clean}.{target_schema}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS ACKNOWLEDGED_AT TIMESTAMP_NTZ",
-                    f"ALTER TABLE {db_clean}.{target_schema}.CTTC_MOCK_CLOSED_TICKETS ADD COLUMN IF NOT EXISTS ARRIVED_AT TIMESTAMP_NTZ",
+                    f"ALTER TABLE {db_clean}.{target_schema}.{t_active} ADD COLUMN IF NOT EXISTS TIME_SPENT_HOURS NUMBER(8,2)",
+                    f"ALTER TABLE {db_clean}.{target_schema}.{t_active} ADD COLUMN IF NOT EXISTS ACKNOWLEDGED_AT TIMESTAMP_NTZ",
+                    f"ALTER TABLE {db_clean}.{target_schema}.{t_active} ADD COLUMN IF NOT EXISTS ARRIVED_AT TIMESTAMP_NTZ",
+                    f"ALTER TABLE {db_clean}.{target_schema}.{t_closed} ADD COLUMN IF NOT EXISTS TIME_SPENT_HOURS NUMBER(8,2)",
+                    f"ALTER TABLE {db_clean}.{target_schema}.{t_closed} ADD COLUMN IF NOT EXISTS ASSIGNED_AT TIMESTAMP_NTZ",
+                    f"ALTER TABLE {db_clean}.{target_schema}.{t_closed} ADD COLUMN IF NOT EXISTS ACKNOWLEDGED_AT TIMESTAMP_NTZ",
+                    f"ALTER TABLE {db_clean}.{target_schema}.{t_closed} ADD COLUMN IF NOT EXISTS ARRIVED_AT TIMESTAMP_NTZ",
                 ):
                     try:
                         cur.execute(col_sql)
@@ -450,7 +453,7 @@ def ensure_v3_snowflake_bootstrap(
                 elif role == "technician":
                     _exec_statement(
                         conn,
-                        f"MERGE INTO {db_clean}.ORG_64SQUARES.CTTC_MOCK_TECHNICIAN_DATA AS t "
+                        f"MERGE INTO {db_clean}.ORG_64SQUARES.LKB_TECHNICIAN_DATA AS t "
                         "USING (SELECT %s AS TECHNICIAN_ID, %s AS NAME, %s AS EMAIL, %s AS PHONE, %s AS SKILLS, %s AS SPECIALIZATIONS, %s AS PASSWORD_HASH) AS s "
                         "ON t.TECHNICIAN_ID = s.TECHNICIAN_ID OR LOWER(t.EMAIL) = LOWER(s.EMAIL) "
                         "WHEN NOT MATCHED THEN INSERT (TECHNICIAN_ID, ORGANISATION_ID, NAME, EMAIL, ROLE, SKILLS, SPECIALIZATIONS, PHONE, SHIFT, SHIFT_START, SHIFT_END, TIMEZONE, STATUS, PASSWORD_HASH) "
@@ -468,7 +471,7 @@ def ensure_v3_snowflake_bootstrap(
                 else:
                     _exec_statement(
                         conn,
-                        f"MERGE INTO {db_clean}.ORG_64SQUARES.CTTC_MOCK_USER_DATA AS t "
+                        f"MERGE INTO {db_clean}.ORG_64SQUARES.LKB_USER_DATA AS t "
                         "USING (SELECT %s AS USER_ID, %s AS NAME, %s AS USER_EMAIL, %s AS USER_PHONENUMBER, %s AS PASSWORD_HASH) AS s "
                         "ON t.USER_ID = s.USER_ID OR LOWER(t.USER_EMAIL) = LOWER(s.USER_EMAIL) "
                         "WHEN NOT MATCHED THEN INSERT (USER_ID, ORGANISATION_ID, NAME, USER_EMAIL, USER_PHONENUMBER, PASSWORD_HASH, IS_ACTIVE) "

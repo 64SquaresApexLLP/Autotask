@@ -7,6 +7,7 @@ import ChatButton from '../../components/ChatButton';
 import { ticketService } from '../../services/ticketService';
 import useAuth from '../../hooks/useAuth';
 import ResolutionView from '../../components/ResolutionView';
+import { getOrgLabels } from '../../utils/orgLabels';
 import { 
   Loader2, 
   Sparkles, 
@@ -20,14 +21,18 @@ import {
   XCircle, 
   Lock, 
   ShieldAlert,
-  Clock
+  Clock,
+  Paperclip,
+  Download
 } from 'lucide-react';
 
 const statusColors = {
   open: 'bg-yellow-100 text-yellow-800',
   new: 'bg-yellow-100 text-yellow-800',
+  'qa triage': 'bg-purple-100 text-purple-800',
   'in-progress': 'bg-blue-100 text-blue-800',
   'in progress': 'bg-blue-100 text-blue-800',
+  'tech lead review': 'bg-amber-100 text-amber-800',
   'on site': 'bg-indigo-100 text-indigo-800',
   resolved: 'bg-green-100 text-green-800',
   closed: 'bg-gray-100 text-gray-800',
@@ -70,21 +75,79 @@ function ViewTicket() {
 
   const [quickAction, setQuickAction] = useState(null); // which lifecycle action is in flight
   const [quickActionMessage, setQuickActionMessage] = useState(null);
+  const [attachments, setAttachments] = useState([]);
+  const [previewUrls, setPreviewUrls] = useState({});
 
+  const orgLabels = getOrgLabels(user);
+
+  useEffect(() => {
+    if (!orgLabels.isLkb || !tId) return;
+    let active = true;
+    const createdUrls = [];
+    ticketService.getAttachments(tId)
+      .then(async (res) => {
+        const list = Array.isArray(res?.attachments) ? res.attachments : [];
+        if (!active) return;
+        setAttachments(list);
+        const previews = {};
+        for (const att of list) {
+          if (String(att.mime_type || '').startsWith('image/')) {
+            try {
+              const url = await ticketService.fetchAttachmentBlobUrl(tId, att.attachment_id);
+              createdUrls.push(url);
+              previews[att.attachment_id] = url;
+            } catch {
+              // ignore preview error; download button remains available
+            }
+          }
+        }
+        if (active) setPreviewUrls(previews);
+      })
+      .catch(() => {
+        if (active) setAttachments([]);
+      });
+    return () => {
+      active = false;
+      createdUrls.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [tId, orgLabels.isLkb]);
   const currentUserId = (user?.username || '').trim().toLowerCase();
+  const currentRoleEntityId = (user?.role_entity_id || '').trim().toLowerCase();
   const currentUserEmail = (user?.email || '').trim().toLowerCase();
   const currentFullName = (user?.full_name || user?.name || '').trim().toLowerCase();
+  const isTechLead = String(user?.technician_role || '').trim().toLowerCase() === 'tech lead';
 
   const assignedTech = (ticket?.assigned_technician || '').trim().toLowerCase();
   const techId = (ticket?.technician_id || '').trim().toLowerCase();
   const techEmail = (ticket?.technician_email || '').trim().toLowerCase();
 
   const isAssignedToMe = Boolean(
-    !user || user.role === 'admin' ||
+    !user || user.role === 'admin' || isTechLead ||
     (currentUserId && (assignedTech === currentUserId || techId === currentUserId)) ||
+    (currentRoleEntityId && (assignedTech === currentRoleEntityId || techId === currentRoleEntityId)) ||
     (currentUserEmail && (techEmail === currentUserEmail || assignedTech === currentUserEmail)) ||
     (currentFullName && (assignedTech === currentFullName || assignedTech.includes(currentFullName)))
   );
+
+  const handleEscalateToDev = async () => {
+    try {
+      setQuickAction('escalate-to-dev');
+      setQuickActionMessage(null);
+      const res = await ticketService.escalateToDev(tId, newWorkNote || '');
+      setQuickActionMessage({
+        type: 'success',
+        text: res?.message || `Escalated to ${res?.assigned_developer || 'Developer'} via AI.`,
+      });
+      await fetchTicket();
+    } catch (err) {
+      setQuickActionMessage({
+        type: 'error',
+        text: err.message || 'Failed to escalate ticket to developer.',
+      });
+    } finally {
+      setQuickAction(null);
+    }
+  };
  
   // Whether the ticket is currently in a resolved state (drives reopen UX)。
   const currentStatusL = (ticket?.status || '' ).toLowerCase();
@@ -324,8 +387,72 @@ function ViewTicket() {
                 <div className="bg-amber-50 border border-amber-200 text-amber-900 px-4 py-3 rounded-lg flex items-center gap-3 text-sm font-medium">
                   <Lock className="w-5 h-5 text-amber-600 flex-shrink-0" />
                   <div>
-                    <strong className="font-semibold text-amber-950">Read-Only Access:</strong> You are not the assigned technician for this ticket ({ticket.assigned_technician || 'Unassigned'}). Modifying status, notes, and resolving is disabled.
+                    <strong className="font-semibold text-amber-950">Read-Only Access:</strong> You are not the assigned {orgLabels.staffRole.toLowerCase()} for this ticket ({ticket.assigned_technician || 'Unassigned'}). Modifying status, notes, and resolving is disabled.
                   </div>
+                </div>
+              )}
+
+              {/* LKB Ticket Workflow Stepper & Actions: QA -> Dev (AI) -> Tech Lead Review -> Resolved */}
+              {orgLabels.isLkb && (
+                <div className="bg-blue-50/60 border border-blue-200 rounded-xl p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold uppercase tracking-wider text-blue-900">
+                      LKB Matterhorn & Ontologics Workflow
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold">
+                      {[
+                        { label: '1. QA Triage', active: ['new', 'open', 'qa triage'].includes(currentStatusL) },
+                        { label: '2. Dev (AI Assigned)', active: ['in progress', 'in-progress', 'assigned'].includes(currentStatusL) },
+                        { label: '3. Tech Lead Review', active: currentStatusL === 'tech lead review' },
+                        { label: '4. Resolved', active: wasResolvedLike },
+                      ].map((step, idx) => (
+                        <span
+                          key={idx}
+                          className={`px-2.5 py-1 rounded-full border ${
+                            step.active
+                              ? 'bg-[#00ABE4] text-white border-[#00ABE4]'
+                              : 'bg-white text-gray-600 border-gray-200'
+                          }`}
+                        >
+                          {step.label}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleEscalateToDev}
+                      disabled={!isAssignedToMe || quickAction !== null || wasResolvedLike}
+                      className="flex items-center gap-1.5 text-xs sm:text-sm font-semibold px-3.5 py-2 rounded-lg bg-purple-600 text-white hover:bg-purple-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      {quickAction === 'escalate-to-dev' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                      QA Escalate to Dev (AI)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleQuickStatus('Tech Lead Review')}
+                      disabled={!isAssignedToMe || quickAction !== null || wasResolvedLike}
+                      className="flex items-center gap-1.5 text-xs sm:text-sm font-semibold px-3.5 py-2 rounded-lg bg-amber-500 text-white hover:bg-amber-600 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      {quickAction === 'Tech Lead Review' ? <Loader2 className="w-4 h-4 animate-spin" /> : <PlayCircle className="w-4 h-4" />}
+                      Submit for Tech Lead Review
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleQuickStatus('Resolved')}
+                      disabled={!isAssignedToMe || quickAction !== null || wasResolvedLike}
+                      className="flex items-center gap-1.5 text-xs sm:text-sm font-semibold px-3.5 py-2 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      {quickAction === 'Resolved' ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle className="w-4 h-4" />}
+                      Approve & Resolve
+                    </button>
+                  </div>
+                  {quickActionMessage && (
+                    <div className={`text-xs sm:text-sm font-medium ${quickActionMessage.type === 'success' ? 'text-emerald-700' : 'text-red-600'}`}>
+                      {quickActionMessage.text}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -389,6 +516,48 @@ function ViewTicket() {
                       <p className="text-sm">{ticket.due_date || 'Not set'}</p>
                     </div>
                   </div>
+
+                  {orgLabels.isLkb && attachments.length > 0 && (
+                    <div className="bg-blue-50/50 border border-blue-200 rounded-lg p-3.5 space-y-3">
+                      <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-blue-900">
+                        <Paperclip className="w-3.5 h-3.5 text-[#00ABE4]" />
+                        <span>Client Attachments & Screenshots ({attachments.length})</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {attachments.map((att) => {
+                          const isImg = String(att.mime_type || '').startsWith('image/');
+                          const thumbUrl = previewUrls[att.attachment_id];
+                          return (
+                            <div
+                              key={att.attachment_id}
+                              className="bg-white border border-blue-200 rounded-lg p-2 flex flex-col gap-2"
+                            >
+                              {isImg && thumbUrl && (
+                                <img
+                                  src={thumbUrl}
+                                  alt={att.original_filename}
+                                  onClick={() => ticketService.openAttachment(tId, att.attachment_id, att.original_filename, att.mime_type)}
+                                  className="w-full h-36 object-contain bg-gray-50 rounded border border-gray-100 cursor-pointer hover:opacity-90"
+                                  title="Click to open full-size screenshot"
+                                />
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => ticketService.openAttachment(tId, att.attachment_id, att.original_filename, att.mime_type)}
+                                className="inline-flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded bg-blue-50/60 text-xs font-medium text-blue-800 hover:bg-blue-100 transition-colors cursor-pointer"
+                              >
+                                <span className="inline-flex items-center gap-1.5 min-w-0">
+                                  <Download className="w-3.5 h-3.5 text-[#00ABE4] flex-shrink-0" />
+                                  <span className="truncate">{att.original_filename}</span>
+                                </span>
+                                <span className="text-gray-400 flex-shrink-0">({Math.max(1, Math.round((att.size_bytes || 0) / 1024))} KB)</span>
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   <div>
                     <label className="block text-sm font-medium text-gray-700 mb-1">Description</label>
@@ -553,11 +722,23 @@ function ViewTicket() {
                       className="w-full border border-gray-300 rounded-lg p-2 disabled:bg-gray-100 disabled:cursor-not-allowed"
                     >
                       <option value="">Select new status</option>
-                      <option value="Open">{wasResolvedLike ? 'Reopen - Open' : 'Open'}</option>
-                      <option value="In Progress">{wasResolvedLike ? 'Reopen - In Progress' : 'In Progress'}</option>
-                      <option value="On Site">On Site (arrived at customer)</option>
-                      <option value="Resolved">Resolved</option>
-                      <option value="Closed">Closed</option>
+                      {orgLabels.isLkb ? (
+                        <>
+                          <option value="QA Triage">QA Triage</option>
+                          <option value="In Progress">{wasResolvedLike ? 'Reopen - In Progress' : 'In Progress (Dev)'}</option>
+                          <option value="Tech Lead Review">Tech Lead Review</option>
+                          <option value="Resolved">Resolved</option>
+                          <option value="Closed">Closed</option>
+                        </>
+                      ) : (
+                        <>
+                          <option value="Open">{wasResolvedLike ? 'Reopen - Open' : 'Open'}</option>
+                          <option value="In Progress">{wasResolvedLike ? 'Reopen - In Progress' : 'In Progress'}</option>
+                          <option value="On Site">On Site (arrived at customer)</option>
+                          <option value="Resolved">Resolved</option>
+                          <option value="Closed">Closed</option>
+                        </>
+                      )}
                     </select>
                   </div>
 

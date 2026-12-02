@@ -20,6 +20,7 @@ import {
 import { useNavigate } from 'react-router-dom';
 import useAuth from '../hooks/useAuth';
 import { ticketService } from '../services/ticketService.js';
+import { getDisplayRole, getOrgLabels } from '../utils/orgLabels.js';
 
 const Header = ({ onRefresh, isRefreshing = false }) => {
   const { user, logout, loading } = useAuth();
@@ -105,11 +106,12 @@ const Header = ({ onRefresh, isRefreshing = false }) => {
       });
 
       // 2. Add high-level system notifications
+      const orgLabels = getOrgLabels(user);
       notifList.push({
         id: 'sys-dispatch',
         ticketId: null,
         title: 'Snowflake Live Telemetry Active',
-        subtitle: 'AutoTask ticket pipeline & technician workload synced.',
+        subtitle: `AutoTask ticket pipeline & ${orgLabels.staffRole.toLowerCase()} workload synced.`,
         type: 'system',
         priority: 'info',
         time: 'Active',
@@ -396,7 +398,7 @@ const Header = ({ onRefresh, isRefreshing = false }) => {
             </div>
             <div className="text-right">
               <p className="text-xs sm:text-sm font-bold text-gray-800 capitalize leading-tight">
-                {user?.role || 'User'}
+                {getDisplayRole(user)}
               </p>
               <p className="text-[10px] sm:text-xs text-gray-600 leading-tight truncate max-w-[100px] sm:max-w-[130px]">
                 {user?.full_name || user?.username}

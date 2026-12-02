@@ -10,6 +10,7 @@ import snowflake.connector
 import re
 import json
 from typing import List, Dict, Optional
+from src.database.tenant_tables import rewrite_org64_table_names
 
 
 def resolve_private_key_path(explicit: str = None) -> Optional[str]:
@@ -254,6 +255,7 @@ class SnowflakeConnection:
             print("Not connected to Snowflake. Please check connection.")
             return []
 
+        query = rewrite_org64_table_names(query)
         for attempt in range(2):
             try:
                 with self.conn.cursor(snowflake.connector.DictCursor) as cur:

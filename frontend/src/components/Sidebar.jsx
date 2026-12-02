@@ -1,10 +1,13 @@
 import React from 'react';
-import { Settings, Wrench, FileText, Users, BarChart3, CheckSquare, AlertCircle, List, Timer, Network, ShieldCheck, Truck, BookOpen } from 'lucide-react';
+import { Settings, Wrench, Code2, FileText, Users, BarChart3, CheckSquare, AlertCircle, List, Timer, Network, ShieldCheck, Truck, BookOpen } from 'lucide-react';
 import useAuth from '../hooks/useAuth';
 import { NavLink } from 'react-router-dom';
+import { getOrgLabels } from '../utils/orgLabels.js';
 
 const Sidebar = () => {
   const { user } = useAuth();
+  const orgLabels = getOrgLabels(user);
+  const StaffIcon = orgLabels.isLkb ? Code2 : Wrench;
   const hasFeature = (featureKey) => {
     if (!user?.features || typeof user.features[featureKey] === 'undefined') {
       return !user?.organisation_id || user.organisation_id === 'CTTC';
@@ -19,7 +22,7 @@ const Sidebar = () => {
   ];
 
   const technicianMenuItems = [
-    { icon: Wrench, label: 'Dashboard', path: '/technician/dashboard' },
+    { icon: StaffIcon, label: 'Dashboard', path: '/technician/dashboard' },
     { icon: List, label: 'My Tickets', path: '/technician/my-tickets' },
     ...(hasFeature('network_ontology') ? [{ icon: Network, label: 'Network Ontology', path: '/technician/ontology' }] : []),
     { icon: Timer, label: 'MTTR Report', path: '/technician/mttr-report' },
@@ -28,7 +31,7 @@ const Sidebar = () => {
 
   const adminMenuItems = [
     { icon: CheckSquare, label: 'Executive Dashboard', path: '/admin/tickets-report' },
-    { icon: Wrench, label: 'Technicians & Shifts', path: '/admin/technicians' },
+    { icon: StaffIcon, label: `${orgLabels.staffRolePlural} & Shifts`, path: '/admin/technicians' },
     { icon: Users, label: 'User Management', path: '/admin/users' },
     { icon: Timer, label: 'Reports', path: '/admin/wider-mttr' },
     ...(hasFeature('ont_truck_roll') ? [{ icon: Truck, label: 'ONT Truck Roll Report', path: '/admin/ont-truck-roll' }] : []),

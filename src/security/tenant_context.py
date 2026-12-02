@@ -481,12 +481,12 @@ class ControlSessionStore:
                     str(uuid.uuid5(uuid.NAMESPACE_DNS, "64squares:tech:engineer1")),
                     "tech64_priya",
                     "priya.ops@64squares-tenant.example",
-                    "Priya Nair (LKB Support Engineer)",
+                    "Priya Nair (LKB Developer)",
                     "technician",
                     os.getenv("ORG64_TECH_INIT_PASSWORD") or "Org64Tech!2026",
                     "TECH-64-01",
                     "+91-000-000-0002",
-                    "Support Technician",
+                    "Matterhorn & Ontologics Developer",
                     "",
                 ),
                 (
@@ -559,6 +559,8 @@ class ControlSessionStore:
         u_clean = (username or "").strip()
         p_clean = (password or "").strip()
         role_l = (requested_role or "user").strip().lower()
+        if role_l == "developer":
+            role_l = "technician"
 
         if not u_clean or not p_clean:
             raise AuthenticationError("Incorrect username or password")
